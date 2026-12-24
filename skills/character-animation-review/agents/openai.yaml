@@ -1,0 +1,4 @@
+interface:
+  display_name: "Maya 角色表演动画与审片"
+  short_description: "通过 Maya Bridge 执行符合表演原则的角色动画制作、轨迹诊断与双速 Playblast 审片"
+  default_prompt: "使用 $character-animation-review 检查当前 Maya 角色骨架、主相机与动作片段，按表演原则制作或精修动画并完成审片验收。"

@@ -1,4 +1,4 @@
 interface:
-  display_name: "Maya Modeling"
-  short_description: "Safe, staged Maya modeling through the local bridge"
-  default_prompt: "Use $maya-modeling to inspect the selected Maya asset and complete only the authorized modeling stages."
+  display_name: "Maya Bridge 建模与动画"
+  short_description: "通过 Maya Codex Bridge 安全执行建模、UV/材质、蒙皮、角色动画制作审片与 FBX 复导交付"
+  default_prompt: "使用 $maya-modeling 检查当前 Maya 2027 场景状态，并在确认范围内执行建模、动画精修或导出核验。"

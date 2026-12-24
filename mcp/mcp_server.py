@@ -41,11 +41,12 @@ TOOLS = [
     },
     {
         "name": "maya_get_mesh_geometry",
-        "description": "Read world-space vertices and polygon faces for one supplied or selected polygon mesh. Read-only; intended for fitted clothing generation.",
+        "description": "Read world-space vertices and polygon faces for one supplied or selected polygon mesh. Optional frame forces Maya DG evaluation at that frame before reading deformed skin vertices without polluting undo history. Read-only.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mesh": {"type": "string", "description": "Optional mesh transform. Defaults to exactly one selected mesh."}
+                "mesh": {"type": "string", "description": "Optional mesh transform. Defaults to exactly one selected mesh."},
+                "frame": {"type": "number", "description": "Optional target frame to force DG evaluation before reading deformed world-space points."}
             },
         },
     },
@@ -269,15 +270,412 @@ TOOLS = [
     },
     {
         "name": "maya_export_fbx",
-        "description": "Export supplied objects, or the current selection, as FBX. filename must be a simple file name and output is confined to the bridge's configured export folder.",
+        "description": "Export supplied objects, or the current selection, as FBX inside the configured export folder (never overwriting). Supports optional animation range/baking and blocks leaked cameras, lights, or preview helper nodes by default.",
         "inputSchema": {
             "type": "object",
             "required": ["filename"],
             "properties": {
                 "filename": {"type": "string", "description": "File name only; .fbx is added when omitted."},
-                "objects": {"type": "array", "items": {"type": "string"}, "description": "Optional transforms to export. Defaults to current selection."}
+                "objects": {"type": "array", "items": {"type": "string"}, "description": "Optional transforms to export. Defaults to current selection."},
+                "include_animation": {"type": "boolean", "description": "Export animation curves/takes. Defaults to false."},
+                "bake_animation": {"type": "boolean", "description": "Bake complex animation on export over [frame_start, frame_end]. Defaults to false."},
+                "frame_start": {"type": "number", "description": "Optional start frame for animation export/baking."},
+                "frame_end": {"type": "number", "description": "Optional end frame for animation export/baking."},
+                "bake_step": {"type": "integer", "minimum": 1, "maximum": 60, "description": "Bake step in frames; defaults to 1."},
+                "input_connections": {"type": "boolean", "description": "Include upstream input connections in FBX; defaults to false to keep rig controllers out of game deliverables."},
+                "reject_preview_nodes": {"type": "boolean", "description": "Refuse export if cameras, lights, or preview-named helper nodes are inside the export hierarchy. Defaults to true."},
+                "allow_preview_names": {"type": "boolean", "description": "Allow preview-like node names while still rejecting cameras and lights. Defaults to false."}
             },
         },
+    },
+    {
+        "name": "maya_get_time_info",
+        "description": "Read current frame, Maya time unit, FPS, playback/animation frame ranges, and optional BPM rhythm-to-frame markers. Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bpm": {"type": "number", "minimum": 1, "maximum": 999, "description": "Optional tempo in beats per minute for beat-to-frame grid calculation."},
+                "beats_per_bar": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Beats per bar when bpm is supplied; defaults to 4."},
+                "beat_origin_frame": {"type": "number", "description": "Frame number corresponding to beat 0; defaults to playbackMin."}
+            },
+        },
+    },
+    {
+        "name": "maya_set_time_info",
+        "description": "Set current frame, playback slider range, animation range, or scene integer FPS inside an atomic Undo Chunk.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "current_time": {"type": "number"},
+                "playback_min": {"type": "number"},
+                "playback_max": {"type": "number"},
+                "animation_start": {"type": "number"},
+                "animation_end": {"type": "number"},
+                "fps": {"type": "number", "minimum": 1, "maximum": 1000},
+                "update_animation_keys": {"type": "boolean", "description": "Rescale existing keyframe times when changing FPS; defaults to false."}
+            },
+        },
+    },
+    {
+        "name": "maya_list_rig_controls",
+        "description": "Scan NURBS rig controller transforms and/or joints (optionally scoped under a root DAG node or namespace), returning hierarchy, rotateOrder, keyable/animated channels, constraints, and world positions. Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "Optional root transform/joint to scope under."},
+                "namespace": {"type": "string", "description": "Optional rig namespace filter."},
+                "include_joints": {"type": "boolean", "description": "Include joint nodes; defaults to true."},
+                "include_nurbs_controls": {"type": "boolean", "description": "Include transforms owning nurbsCurve shapes; defaults to true."},
+                "only_animated": {"type": "boolean", "description": "Return only nodes with connected animCurves; defaults to false."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum nodes returned; defaults to 300."}
+            },
+        },
+    },
+    {
+        "name": "maya_get_channel_attributes",
+        "description": "Read keyable/channel-box attributes (values, defaults, limits, locks, incoming connections, animCurves) plus world/local positions and unit quaternions for supplied or selected controls/joints, optionally evaluated at a specific frame. Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "objects": {"type": "array", "items": {"type": "string"}, "description": "Optional controls/joints; defaults to current selection."},
+                "frame": {"type": "number", "description": "Optional frame to evaluate DG state at without altering timeline/undo."},
+                "include_non_keyable": {"type": "boolean", "description": "Include user-defined non-keyable attributes; defaults to false."}
+            },
+        },
+    },
+    {
+        "name": "maya_set_attributes",
+        "description": "Batch-edit unlocked writable channel attributes or reset attributes to default values across one or more controls/joints inside a single Undo Chunk, optionally setting keyframes.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["edits"],
+            "properties": {
+                "frame": {"type": "number", "description": "Optional target frame to move to before setting values."},
+                "set_keyframe": {"type": "boolean", "description": "Also set a keyframe on each edited attribute; defaults to false."},
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": ["object"],
+                        "properties": {
+                            "object": {"type": "string"},
+                            "attributes": {"type": "object", "description": "Map of attributeName -> number or boolean value."},
+                            "reset_to_default": {"type": "array", "items": {"type": "string"}, "description": "Attribute names to reset to their rig default values."}
+                        },
+                    },
+                }
+            },
+        },
+    },
+    {
+        "name": "maya_get_keyframes",
+        "description": "Read keyframe times, values, and in/out tangent types for supplied or selected controls/joints, optionally filtered by attributes and frame range. Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "objects": {"type": "array", "items": {"type": "string"}},
+                "attributes": {"type": "array", "items": {"type": "string"}},
+                "frame_start": {"type": "number"},
+                "frame_end": {"type": "number"}
+            },
+        },
+    },
+    {
+        "name": "maya_set_keyframes",
+        "description": "Set one or many keyframes across multiple controls, attributes, and frames with optional tangent types inside a single atomic Undo Chunk.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["keyframes"],
+            "properties": {
+                "default_in_tangent": {"type": "string", "enum": ["auto", "spline", "clamped", "linear", "flat", "step", "stepnext", "plateau", "fixed"]},
+                "default_out_tangent": {"type": "string", "enum": ["auto", "spline", "clamped", "linear", "flat", "step", "stepnext", "plateau", "fixed"]},
+                "keyframes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10000,
+                    "items": {
+                        "type": "object",
+                        "required": ["object", "attribute", "time", "value"],
+                        "properties": {
+                            "object": {"type": "string"},
+                            "attribute": {"type": "string"},
+                            "time": {"type": "number"},
+                            "value": {"type": ["number", "boolean"]},
+                            "in_tangent": {"type": "string"},
+                            "out_tangent": {"type": "string"}
+                        },
+                    },
+                }
+            },
+        },
+    },
+    {
+        "name": "maya_delete_keyframes",
+        "description": "Delete keyframes on explicit controls/joints within an explicit bounded [frame_start, frame_end] range inside an atomic Undo Chunk.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["objects", "frame_start", "frame_end"],
+            "properties": {
+                "objects": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "attributes": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "frame_start": {"type": "number"},
+                "frame_end": {"type": "number"}
+            },
+        },
+    },
+    {
+        "name": "maya_get_anim_curves",
+        "description": "Read detailed Graph Editor animCurve data (keys, tangent types, angles, weights, lock state, and pre/postInfinity cycle modes) for supplied or selected objects. Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "objects": {"type": "array", "items": {"type": "string"}},
+                "attributes": {"type": "array", "items": {"type": "string"}}
+            },
+        },
+    },
+    {
+        "name": "maya_set_anim_curve_tangents",
+        "description": "Edit Graph Editor curve tangent types, broken/weighted tangent angles & weights, and pre/postInfinity cycle modes on explicit objects and attributes inside an atomic Undo Chunk.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["objects", "attributes"],
+            "properties": {
+                "objects": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "attributes": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "frame_start": {"type": "number"},
+                "frame_end": {"type": "number"},
+                "in_tangent_type": {"type": "string", "enum": ["auto", "spline", "clamped", "linear", "flat", "step", "stepnext", "plateau", "fixed"]},
+                "out_tangent_type": {"type": "string", "enum": ["auto", "spline", "clamped", "linear", "flat", "step", "stepnext", "plateau", "fixed"]},
+                "in_angle": {"type": "number"},
+                "out_angle": {"type": "number"},
+                "in_weight": {"type": "number"},
+                "out_weight": {"type": "number"},
+                "lock_tangents": {"type": "boolean"},
+                "weighted_tangents": {"type": "boolean"},
+                "pre_infinity": {"type": "string", "enum": ["constant", "linear", "cycle", "cycleRelative", "oscillate"]},
+                "post_infinity": {"type": "string", "enum": ["constant", "linear", "cycle", "cycleRelative", "oscillate"]}
+            },
+        },
+    },
+    {
+        "name": "maya_euler_filter",
+        "description": "Run Maya Euler Filter across rotation animCurves (rotateX/Y/Z) of explicit controls/joints to eliminate 180/360-degree gimbal flips, wrapped in an Undo Chunk.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["objects"],
+            "properties": {
+                "objects": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+            },
+        },
+    },
+    {
+        "name": "maya_bake_animation",
+        "description": "Bake IK, constraint, or procedural motion down to explicit keyframes over [frame_start, frame_end] with optional automatic Euler filtering, wrapped in an Undo Chunk.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["objects", "frame_start", "frame_end"],
+            "properties": {
+                "objects": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "frame_start": {"type": "number"},
+                "frame_end": {"type": "number"},
+                "sample_by": {"type": "number", "minimum": 0.01, "maximum": 60, "description": "Bake step; defaults to 1.0."},
+                "attributes": {"type": "array", "items": {"type": "string"}},
+                "smart_bake": {"type": "boolean", "description": "Sparse smart bake; defaults to false."},
+                "preserve_outside_keys": {"type": "boolean", "description": "Preserve keys outside bake range; defaults to true."},
+                "apply_euler_filter": {"type": "boolean", "description": "Run Euler Filter on baked rotation curves; defaults to true."},
+                "delete_constraints_after_bake": {"type": "boolean", "description": "Delete incoming constraints after baking; defaults to false."}
+            },
+        },
+    },
+    {
+        "name": "maya_project_to_camera",
+        "description": "Project 3D joints, object-local offsets (e.g. prop stick tip/grip), deformed mesh vertices, or world points into a Maya camera's 2D screen pixel space across frames. Reports screen left/right zones, pixel displacement at display size, and 2D foreshortening ratios. Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["points"],
+            "properties": {
+                "camera": {"type": "string", "description": "Camera transform or shape; defaults to persp."},
+                "width": {"type": "integer", "minimum": 64, "maximum": 8192, "description": "Target display width in pixels; defaults to 1920."},
+                "height": {"type": "integer", "minimum": 64, "maximum": 8192, "description": "Target display height in pixels; defaults to 1080."},
+                "frames": {"type": "array", "minItems": 1, "maxItems": 240, "items": {"type": "number"}},
+                "points": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": {
+                        "type": "object",
+                        "required": ["label"],
+                        "properties": {
+                            "label": {"type": "string"},
+                            "object": {"type": "string"},
+                            "local_offset": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                            "mesh": {"type": "string"},
+                            "vertex_index": {"type": "integer", "minimum": 0},
+                            "world_point": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
+                        },
+                    },
+                },
+                "segments": {
+                    "type": "array",
+                    "description": "Pairs of point labels [fromLabel, toLabel] to measure 2D screen pixel length, screen angle, depth direction, and foreshortening ratio.",
+                    "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string"}},
+                }
+            },
+        },
+    },
+    {
+        "name": "maya_analyze_motion_trajectories",
+        "description": "Sample per-frame evaluated world & camera-screen trajectories for joints, prop offsets, or deformed vertices across [frame_start, frame_end]. Detects velocity spikes, direction reversals, hold overshoot micro-circles, planted foot contact drift, quaternion hemisphere flips, and loop boundary discontinuities. Read-only (optional SVG arc export).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["targets", "frame_start", "frame_end"],
+            "properties": {
+                "frame_start": {"type": "number"},
+                "frame_end": {"type": "number"},
+                "step": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "Frame sampling step; defaults to 1.0."},
+                "camera": {"type": "string", "description": "Optional camera for simultaneous 2D pixel trajectory projection."},
+                "width": {"type": "integer", "minimum": 64, "maximum": 8192},
+                "height": {"type": "integer", "minimum": 64, "maximum": 8192},
+                "check_cycle": {"type": "boolean", "description": "Audit loop start/end pose, velocity, rotation continuity, and duplicate boundary stall frames; defaults to false."},
+                "include_samples": {"type": "boolean", "description": "Include raw per-frame world/pixel coordinates; defaults to true."},
+                "export_svg_filename": {"type": "string", "description": "Optional simple .svg filename to write a 2D motion-arc overlay under export_root/previews/."},
+                "targets": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                        "type": "object",
+                        "required": ["label"],
+                        "properties": {
+                            "label": {"type": "string"},
+                            "object": {"type": "string"},
+                            "local_offset": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                            "mesh": {"type": "string"},
+                            "vertex_index": {"type": "integer", "minimum": 0},
+                            "contact_ranges": {
+                                "type": "array",
+                                "description": "Frame intervals [[start, end], ...] where this target must remain planted without sliding.",
+                                "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
+                            }
+                        },
+                    },
+                }
+            },
+        },
+    },
+    {
+        "name": "maya_check_mesh_clearance",
+        "description": "Evaluate deformed polygon meshes mesh_a and mesh_b across specified frames (with forced DG update) to measure minimum surface clearance and detect skin/prop interpenetration. Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["mesh_a", "mesh_b"],
+            "properties": {
+                "mesh_a": {"type": "string"},
+                "mesh_b": {"type": "string"},
+                "frames": {"type": "array", "minItems": 1, "maxItems": 120, "items": {"type": "number"}},
+                "vertex_indices_a": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Optional subset of vertex indices on mesh_a to check."},
+                "region_min": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}, "description": "Optional world-space AABB min corner filter."},
+                "region_max": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}, "description": "Optional world-space AABB max corner filter."}
+            },
+        },
+    },
+    {
+        "name": "maya_snapshot_animation",
+        "description": "Save a non-overwriting JSON snapshot of all keyable channel values and animCurves for supplied controls/joints (or under a rig root) into export_root/snapshots/ for non-destructive iteration.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["filename"],
+            "properties": {
+                "filename": {"type": "string", "description": "Simple snapshot name; .anim.json is added when omitted."},
+                "objects": {"type": "array", "items": {"type": "string"}},
+                "root": {"type": "string", "description": "Optional rig root transform/joint to snapshot all controls/joints beneath."}
+            },
+        },
+    },
+    {
+        "name": "maya_diff_or_restore_animation",
+        "description": "Compare current animation against a saved snapshot (verifying zero unintended changes inside protected_frame_ranges) when mode='diff', or restore curves/values inside an atomic Undo Chunk when mode='restore'.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["filename"],
+            "properties": {
+                "filename": {"type": "string"},
+                "mode": {"type": "string", "enum": ["diff", "restore"], "description": "Defaults to 'diff'."},
+                "objects": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of objects to diff or restore."},
+                "protected_frame_ranges": {
+                    "type": "array",
+                    "description": "Frame intervals [[start, end], ...] that must remain unchanged (in diff mode) or be selectively restored (in restore mode).",
+                    "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
+                },
+                "tolerance": {"type": "number", "minimum": 1e-8, "maximum": 1.0}
+            },
+        },
+    },
+    {
+        "name": "maya_capture_viewport",
+        "description": "Capture a single-frame PNG screenshot to export_root/previews/ (never overwriting) from an explicit camera or a temporary non-destructive review_view (front/side/left_side/right_side/back/three_quarter/oblique_side).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["filename"],
+            "properties": {
+                "filename": {"type": "string"},
+                "camera": {"type": "string", "description": "Explicit camera transform or shape; defaults to persp when review_view is omitted."},
+                "review_view": {"type": "string", "enum": ["front", "side", "right_side", "left_side", "back", "three_quarter", "oblique_side"]},
+                "focus_objects": {"type": "array", "items": {"type": "string"}, "description": "Objects to auto-frame when using review_view."},
+                "frame": {"type": "number"},
+                "width": {"type": "integer", "minimum": 128, "maximum": 4096, "description": "Defaults to 1280; values 128..4096 accepted."},
+                "height": {"type": "integer", "minimum": 128, "maximum": 4096, "description": "Defaults to 720; values 128..4096 accepted."},
+                "show_nurbs_curves": {"type": "boolean"},
+                "show_joints": {"type": "boolean"},
+                "show_wireframe": {"type": "boolean"},
+                "show_ornaments": {"type": "boolean"}
+            },
+        },
+    },
+    {
+        "name": "maya_playblast",
+        "description": "Capture every single frame at native scene FPS (no dropped or interpolated frames) from an explicit camera or temporary review_view, encoding continuous H.264 .mp4 review videos at requested speeds (defaults to [1.0, 0.5] for mandatory real-time and half-speed review) under export_root/previews/.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["filename_prefix"],
+            "properties": {
+                "filename_prefix": {"type": "string", "description": "Safe alphanumeric/underscore prefix; produces <prefix>_1x.mp4 and <prefix>_0p5x.mp4."},
+                "frame_start": {"type": "number"},
+                "frame_end": {"type": "number"},
+                "camera": {"type": "string"},
+                "review_view": {"type": "string", "enum": ["front", "side", "right_side", "left_side", "back", "three_quarter", "oblique_side"]},
+                "focus_objects": {"type": "array", "items": {"type": "string"}},
+                "speeds": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "number", "minimum": 0.1, "maximum": 4.0}, "description": "Playback speed multipliers; defaults to [1.0, 0.5]."},
+                "width": {"type": "integer", "minimum": 128, "maximum": 4096},
+                "height": {"type": "integer", "minimum": 128, "maximum": 4096},
+                "keep_frames": {"type": "boolean", "description": "Keep raw intermediate PNG frames; defaults to false."},
+                "show_nurbs_curves": {"type": "boolean"},
+                "show_joints": {"type": "boolean"},
+                "show_wireframe": {"type": "boolean"},
+                "show_ornaments": {"type": "boolean"}
+            },
+        },
+    },
+    {
+        "name": "maya_verify_exported_fbx",
+        "description": "Re-import an exported FBX inside an isolated headless mayapy subprocess (never touching the active Maya scene) to verify joint names, unit root scale, FPS/duration, absence of leaked cameras/lights, post-bake quaternion flip freedom, and transform agreement with live scene nodes.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["filename"],
+            "properties": {
+                "filename": {"type": "string", "description": "Exported FBX filename inside export_root."},
+                "expected_joints": {"type": "array", "items": {"type": "string"}},
+                "compare_with_live_nodes": {"type": "array", "items": {"type": "string"}, "description": "Optional live scene joints/props whose world transforms are compared against the re-imported FBX."},
+                "sample_frames": {"type": "array", "maxItems": 60, "items": {"type": "number"}}
+            },
+        },
+    },
+    {
+        "name": "maya_undo",
+        "description": "Trigger one Maya Undo step to roll back the most recent write Undo Chunk.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
 ]
 
@@ -305,7 +703,7 @@ def _bridge_call(action, payload):
     request = json.dumps({"token": config["token"], "action": action, "payload": payload}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
-            client.settimeout(30)
+            client.settimeout(180)
             client.sendall(request)
             response = client.makefile("rb").readline(MAX_MCP_MESSAGE_BYTES + 1)
     except OSError as error:
@@ -403,7 +801,7 @@ def _handle(message):
     if method == "initialize":
         requested_version = params.get("protocolVersion")
         protocol_version = requested_version if isinstance(requested_version, str) and requested_version else DEFAULT_PROTOCOL_VERSION
-        return {"protocolVersion": protocol_version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "maya-codex-bridge", "version": "0.2.0"}}
+        return {"protocolVersion": protocol_version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "maya-codex-bridge", "version": "0.3.0"}}
     if method in ("notifications/initialized", "notifications/cancelled"):
         return {}
     if method == "tools/list":

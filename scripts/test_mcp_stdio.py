@@ -67,12 +67,37 @@ def main():
             "maya_set_uvs",
             "maya_export_uv_snapshot",
             "maya_assign_file_texture",
+            "maya_get_time_info",
+            "maya_set_time_info",
+            "maya_list_rig_controls",
+            "maya_get_channel_attributes",
+            "maya_set_attributes",
+            "maya_get_keyframes",
+            "maya_set_keyframes",
+            "maya_delete_keyframes",
+            "maya_get_anim_curves",
+            "maya_set_anim_curve_tangents",
+            "maya_euler_filter",
+            "maya_bake_animation",
+            "maya_project_to_camera",
+            "maya_analyze_motion_trajectories",
+            "maya_check_mesh_clearance",
+            "maya_snapshot_animation",
+            "maya_diff_or_restore_animation",
+            "maya_capture_viewport",
+            "maya_playblast",
+            "maya_verify_exported_fbx",
+            "maya_undo",
         }
         assert required.issubset(names), names
+        assert len(names) == 42, f"Expected 42 tools, got {len(names)}"
         schemas = {tool["name"]: tool["inputSchema"] for tool in tools["result"]["tools"]}
         assert schemas["maya_set_uvs"]["required"] == ["mesh", "uvs", "face_uvs"]
         assert schemas["maya_export_uv_snapshot"]["properties"]["width"]["maximum"] == 8192
         assert "texture_path" in schemas["maya_assign_file_texture"]["required"]
+        assert "include_animation" in schemas["maya_export_fbx"]["properties"]
+        assert schemas["maya_playblast"]["required"] == ["filename_prefix"]
+        assert schemas["maya_verify_exported_fbx"]["required"] == ["filename"]
         assert schemas["maya_repair_bind_pose"]["required"] == [
             "mesh",
             "pose",

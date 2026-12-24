@@ -1,7 +1,7 @@
 {
   "name": "maya-codex-bridge",
-  "version": "0.2.0+codex.20260904140114",
-  "description": "Authenticated, constrained local MCP control for Autodesk Maya 2027 modeling, bind-pose diagnostics, UV, texture, and delivery workflows.",
+  "version": "0.3.0+codex.20261224210500",
+  "description": "Authenticated, constrained local MCP control for Autodesk Maya 2027 modeling, character animation authoring & review, bind-pose diagnostics, UV editing, textures, and verified FBX delivery.",
   "author": {
     "name": "MonkeyNote local tools"
   },
@@ -9,8 +9,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Maya Codex Bridge",
-    "shortDescription": "Inspect, model, diagnose skin, unwrap, and texture safely in Maya 2027.",
-    "longDescription": "A local, authenticated bridge between Codex and Maya 2027 for constrained scene inspection, polygon creation, bind-pose diagnostics and guarded repair, UV editing and snapshots, allowlisted file textures, materials, rig-aware assets, skinning, and FBX export. It exposes allowlisted Maya API operations and never sends mouse or keyboard events.",
+    "shortDescription": "Inspect, model, animate, review dual-speed playblasts, and verify FBX in Maya 2027.",
+    "longDescription": "A local, authenticated MCP bridge for Maya 2027 supporting both Codex and Antigravity. Provides allowlisted Maya API tools for scene inspection, polygon creation, UV editing, materials/textures, bind-pose diagnostics, rig control & channel authoring, Graph Editor curves/tangents, Euler filtering, camera 2D projection, per-frame trajectory & skin clearance checks, non-destructive animation snapshots, dual-speed 1x/0.5x MP4 playblasts, and headless mayapy FBX re-import verification.",
     "developerName": "MonkeyNote local tools",
     "category": "Productivity",
     "capabilities": [
@@ -18,10 +18,10 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Check Maya status and inspect the selected asset without changing the scene.",
+      "Check Maya status and inspect the selected asset or rig controls without changing the scene.",
+      "Author and review character performance animation with 1x/0.5x playblasts, camera projection, and trajectory checks.",
       "Build a staged Maya model from the selected mesh and report each verified quality check.",
-      "Inspect UVs, assign a local texture, and export a safe UV snapshot.",
-      "Diagnose an FBX bind-pose warning and propose only a guarded, evidence-backed repair."
+      "Diagnose an FBX bind-pose warning or verify an exported animation FBX in an isolated headless session."
     ]
   }
 }

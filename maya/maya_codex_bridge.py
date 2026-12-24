@@ -8,12 +8,17 @@ MEL/Python received from a client.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hmac
 import json
 import math
 import os
 import re
+import shutil
 import socketserver
+import statistics
+import subprocess
+import tempfile
 import threading
 from pathlib import Path
 
@@ -25,7 +30,7 @@ import maya.OpenMaya as om1
 import maya.OpenMayaMPx as ompx
 
 
-PLUGIN_VERSION = "0.2.6"
+PLUGIN_VERSION = "0.3.0"
 DEFAULT_CONFIG_PATH = Path.home() / ".maya_codex_bridge" / "config.json"
 MAX_REQUEST_BYTES = 12_000_000
 MAX_VERTICES = 200_000
@@ -621,22 +626,33 @@ def _payload_mesh_or_selection(payload, label="网格"):
 
 def _mesh_geometry(payload):
     transform = _payload_mesh_or_selection(payload, "身体网格")
-    mesh_fn = _mesh_function(transform)
-    points = mesh_fn.getPoints(om2.MSpace.kWorld)
-    polygon_counts, polygon_connects = mesh_fn.getVertices()
-    faces = []
-    cursor = 0
-    for count in polygon_counts:
-        count = int(count)
-        faces.append([int(value) for value in polygon_connects[cursor:cursor + count]])
-        cursor += count
-    return {
+    requested_frame = payload.get("frame")
+    if requested_frame is not None:
+        if not isinstance(requested_frame, (int, float)) or isinstance(requested_frame, bool) or not math.isfinite(float(requested_frame)):
+            raise BridgeError("frame 必须是有限数字。")
+        requested_frame = float(requested_frame)
+    # 若指定了目标帧，强制刷新 Maya 依赖图（DG）以获取真实的蒙皮/变形后世界空间顶点，随后无损恢复原时间轴位置
+    with _without_undo_and_restore_time(requested_frame):
+        mesh_fn = _mesh_function(transform)
+        points = mesh_fn.getPoints(om2.MSpace.kWorld)
+        polygon_counts, polygon_connects = mesh_fn.getVertices()
+        faces = []
+        cursor = 0
+        for count in polygon_counts:
+            count = int(count)
+            faces.append([int(value) for value in polygon_connects[cursor:cursor + count]])
+            cursor += count
+        bounds = _mesh_bounds(transform)
+    result = {
         "transform": transform,
         "vertices": [[float(point.x), float(point.y), float(point.z)] for point in points],
         "faces": faces,
-        "bounds": _mesh_bounds(transform),
+        "bounds": bounds,
         "skinCluster": _skin_cluster(transform),
     }
+    if requested_frame is not None:
+        result["frame"] = requested_frame
+    return result
 
 
 def _get_uvs(payload):
@@ -1452,6 +1468,7 @@ def _copy_skin_weights(payload):
 
 
 def _export_fbx(payload):
+    """导出受控 FBX（兼容静态模型与烘焙动画片段，并自动拦截混入的预览相机/灯光/辅助物）。"""
     filename = payload.get("filename")
     requested = payload.get("objects")
     if requested is None:
@@ -1460,15 +1477,87 @@ def _export_fbx(payload):
         objects = [_existing_transform(value, "导出对象") for value in requested]
     else:
         raise BridgeError("objects 为空；请提供至少一个 transform，或先在 Maya 中选中对象。")
+
+    include_animation = payload.get("include_animation", False)
+    bake_animation = payload.get("bake_animation", False)
+    input_connections = payload.get("input_connections", False)
+    reject_preview_nodes = payload.get("reject_preview_nodes", True)
+    allow_preview_names = payload.get("allow_preview_names", False)
+    for flag_name, flag_val in (
+        ("include_animation", include_animation),
+        ("bake_animation", bake_animation),
+        ("input_connections", input_connections),
+        ("reject_preview_nodes", reject_preview_nodes),
+        ("allow_preview_names", allow_preview_names),
+    ):
+        if not isinstance(flag_val, bool):
+            raise BridgeError(f"{flag_name} 必须是布尔值。")
+
+    bake_step = payload.get("bake_step", 1)
+    if not isinstance(bake_step, int) or isinstance(bake_step, bool) or not 1 <= bake_step <= 60:
+        raise BridgeError("bake_step 必须是 1 到 60 的整数。")
+
+    frame_start = payload.get("frame_start")
+    frame_end = payload.get("frame_end")
+    if bake_animation:
+        include_animation = True
+    if include_animation:
+        if frame_start is None and hasattr(cmds, "playbackOptions"):
+            frame_start = float(cmds.playbackOptions(query=True, minTime=True))
+        if frame_end is None and hasattr(cmds, "playbackOptions"):
+            frame_end = float(cmds.playbackOptions(query=True, maxTime=True))
+        if frame_start is not None:
+            frame_start = _finite_number(frame_start, "frame_start")
+        if frame_end is not None:
+            frame_end = _finite_number(frame_end, "frame_end")
+        if frame_start is not None and frame_end is not None and frame_start > frame_end:
+            raise BridgeError("frame_start 不能大于 frame_end。")
+
+    if reject_preview_nodes:
+        forbidden = _scan_forbidden_export_nodes(objects, allow_preview_names=allow_preview_names)
+        if forbidden:
+            raise BridgeError(
+                "导出对象层级中检测到预览相机、灯光或预览占位节点，已按交付隔离规范拒绝导出："
+                + "；".join(forbidden)
+            )
+
     destination = _safe_export_destination(filename, ".fbx")
+    if destination.exists():
+        raise BridgeError(f"导出文件已存在，Bridge 不会覆盖：{destination}")
     try:
         cmds.loadPlugin("fbxmaya", quiet=True)
     except RuntimeError as error:
         raise BridgeError("无法加载 Maya FBX 插件 fbxmaya。请在 Plug-in Manager 中启用 FBX。") from error
+
     previous_selection = cmds.ls(selection=True, long=True) or []
     cmds.select(objects, replace=True)
-    escaped = str(destination).replace('\\', '\\\\').replace('"', '\\"')
+    escaped = str(destination).replace("\\", "\\\\").replace('"', '\\"')
     try:
+        # 仅当启用动画参数或环境支持 FBX 选项命令时写入安全导出配置，避免把相机/灯光与控制器输入连接带入游戏交付包
+        if include_animation or "input_connections" in payload:
+            fbx_setup_cmds = [
+                "FBXExportCameras -v false;",
+                "FBXExportLights -v false;",
+                "FBXExportSkins -v true;",
+                "FBXExportShapes -v true;",
+                f"FBXExportInputConnections -v {'true' if input_connections else 'false'};",
+            ]
+            if include_animation:
+                fbx_setup_cmds.append("FBXExportAnimationOnly -v false;")
+                if bake_animation and frame_start is not None and frame_end is not None:
+                    fbx_setup_cmds.extend([
+                        "FBXExportBakeComplexAnimation -v true;",
+                        f"FBXExportBakeComplexStart -v {int(round(frame_start))};",
+                        f"FBXExportBakeComplexEnd -v {int(round(frame_end))};",
+                        f"FBXExportBakeComplexStep -v {bake_step};",
+                    ])
+                else:
+                    fbx_setup_cmds.append("FBXExportBakeComplexAnimation -v false;")
+            for fbx_cmd in fbx_setup_cmds:
+                try:
+                    mel.eval(fbx_cmd)
+                except RuntimeError:
+                    pass
         mel.eval(f'FBXExport -f "{escaped}" -s;')
     except RuntimeError as error:
         raise BridgeError(f"FBX 导出失败：{error}") from error
@@ -1477,7 +1566,2657 @@ def _export_fbx(payload):
             cmds.select(previous_selection, replace=True)
         else:
             cmds.select(clear=True)
-    return {"exported": str(destination), "objects": objects}
+    result = {
+        "exported": str(destination),
+        "objects": objects,
+        "includeAnimation": include_animation,
+        "bakeAnimation": bake_animation,
+        "inputConnections": input_connections,
+    }
+    if include_animation and frame_start is not None and frame_end is not None:
+        result["frameRange"] = [frame_start, frame_end]
+    return result
+
+
+# ==============================================================================
+# 角色动画制作、空间轨迹诊断、双速 Playblast 审片与独立复导核验模块 (v0.3.0)
+# ==============================================================================
+
+TIME_UNIT_TO_FPS = {
+    "game": 15.0,
+    "film": 24.0,
+    "pal": 25.0,
+    "ntsc": 30.0,
+    "show": 48.0,
+    "palf": 50.0,
+    "ntscf": 60.0,
+    "sec": 1.0,
+    "millisec": 1000.0,
+}
+FPS_TO_TIME_UNIT = {
+    15: "game",
+    24: "film",
+    25: "pal",
+    30: "ntsc",
+    48: "show",
+    50: "palf",
+    60: "ntscf",
+}
+ROTATE_ORDER_NAMES = ("xyz", "yzx", "zxy", "xzy", "yxz", "zyx")
+VALID_TANGENT_TYPES = {"auto", "spline", "clamped", "linear", "flat", "step", "stepnext", "plateau", "fixed"}
+VALID_INFINITY_TYPES = {"constant", "linear", "cycle", "cycleRelative", "oscillate"}
+FORBIDDEN_LIGHT_SHAPE_TYPES = {
+    "light",
+    "ambientlight",
+    "directionallight",
+    "pointlight",
+    "spotlight",
+    "arealight",
+    "volumelight",
+    "aiarealight",
+    "aiskydomelight",
+    "aimishlight",
+    "aiphotometriclight",
+}
+PREVIEW_NAME_PATTERNS = re.compile(
+    r"(?:^|[|_:])(?:__maya_bridge_review_cam__|preview(?:_|$)|ref_board|reference_board|blackboard_preview|pupil_placeholder|title_card|review_cam)",
+    re.IGNORECASE,
+)
+
+
+def _finite_number(value, label, minimum=None, maximum=None):
+    """校验并返回有限浮点数。"""
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)):
+        raise BridgeError(f"{label} 必须是有限数字。")
+    result = float(value)
+    if minimum is not None and result < minimum:
+        raise BridgeError(f"{label} 不能小于 {minimum}。")
+    if maximum is not None and result > maximum:
+        raise BridgeError(f"{label} 不能大于 {maximum}。")
+    return result
+
+
+def _safe_subdir_destination(subdir, filename, suffix):
+    """在配置的 export_root 指定安全子目录下构造不覆盖的目标路径。"""
+    if not isinstance(filename, str) or not filename or Path(filename).name != filename:
+        raise BridgeError("filename 只能是简单文件名，不能包含路径分隔符。")
+    if not filename.lower().endswith(suffix.lower()):
+        filename = f"{filename}{suffix}"
+    if not re.fullmatch(rf"[A-Za-z0-9_.-]+{re.escape(suffix)}", filename, flags=re.IGNORECASE):
+        raise BridgeError(f"filename 只能包含字母、数字、下划线、连字符和点，并以 {suffix} 结束。")
+    config = _load_config()
+    export_root = Path(config["export_root"]).resolve()
+    target_dir = (export_root / subdir).resolve()
+    if os.path.commonpath([str(export_root), str(target_dir)]) != str(export_root):
+        raise BridgeError("子目录超出安全导出目录。")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    destination = (target_dir / filename).resolve()
+    if os.path.commonpath([str(target_dir), str(destination)]) != str(target_dir):
+        raise BridgeError("导出文件路径超出安全导出目录。")
+    return destination
+
+
+def _parse_time_unit_fps(unit):
+    """将 Maya 时间单位字符串解析为浮点 FPS。"""
+    if not isinstance(unit, str):
+        return 24.0
+    lowered = unit.strip().lower()
+    if lowered in TIME_UNIT_TO_FPS:
+        return TIME_UNIT_TO_FPS[lowered]
+    matched = re.fullmatch(r"(\d+(?:\.\d+)?)fps", lowered)
+    if matched:
+        return float(matched.group(1))
+    return 24.0
+
+
+def _fps_to_maya_unit(fps_value):
+    """将目标 FPS 转换为 Maya currentUnit 支持的时间单位标识。"""
+    fps_num = _finite_number(fps_value, "fps", minimum=1.0, maximum=1000.0)
+    rounded = int(round(fps_num))
+    if abs(fps_num - rounded) > 1e-4:
+        raise BridgeError("Maya 仅支持整数帧率单位（如 24、25、30、60、120）。")
+    if rounded in FPS_TO_TIME_UNIT:
+        return FPS_TO_TIME_UNIT[rounded]
+    return f"{rounded}fps"
+
+
+@contextmanager
+def _without_undo_and_restore_time(target_frame=None):
+    """只读评估辅助上下文：临时关闭 Undo 栈记录，强制刷新指定帧的依赖图（DG），退出时恢复原时间帧。"""
+    has_undo = hasattr(cmds, "undoInfo")
+    has_time = hasattr(cmds, "currentTime")
+    prev_undo_state = None
+    original_time = None
+    if has_undo:
+        try:
+            prev_undo_state = bool(cmds.undoInfo(query=True, stateWithoutFlush=True))
+            cmds.undoInfo(stateWithoutFlush=False)
+        except Exception:
+            prev_undo_state = None
+    try:
+        if target_frame is not None and has_time:
+            original_time = float(cmds.currentTime(query=True))
+            cmds.currentTime(float(target_frame), edit=True, update=True)
+        yield
+    finally:
+        if original_time is not None and has_time:
+            try:
+                cmds.currentTime(original_time, edit=True, update=True)
+            except Exception:
+                pass
+        if prev_undo_state is not None and has_undo:
+            try:
+                cmds.undoInfo(stateWithoutFlush=prev_undo_state)
+            except Exception:
+                pass
+
+
+@contextmanager
+def _atomic_undo_chunk(chunk_name):
+    """写入型工具原子级 Undo Chunk：支持用户在 Maya 中按一次 Cmd+Z 回退整批操作，异常时自动回滚已发生的变更。"""
+    state = {"mutated": False}
+    has_undo = hasattr(cmds, "undoInfo")
+    if has_undo:
+        cmds.undoInfo(openChunk=True, chunkName=chunk_name)
+    failed = False
+    try:
+        yield state
+    except Exception:
+        failed = True
+        raise
+    finally:
+        if has_undo:
+            try:
+                cmds.undoInfo(closeChunk=True)
+            except Exception:
+                pass
+            if failed and state["mutated"] and hasattr(cmds, "undo"):
+                try:
+                    cmds.undo()
+                except Exception:
+                    pass
+
+
+def _scan_forbidden_export_nodes(objects, allow_preview_names=False):
+    """扫描待导出对象及其全部子层级，拦截混入的相机、灯光和预览占位物。"""
+    issues = []
+    visited = set()
+    candidates = list(objects)
+    if hasattr(cmds, "listRelatives"):
+        for obj in objects:
+            descendants = cmds.listRelatives(obj, allDescendents=True, fullPath=True) or []
+            candidates.extend(descendants)
+    for node in candidates:
+        if node in visited or not cmds.objExists(node):
+            continue
+        visited.add(node)
+        ntype = str(cmds.nodeType(node) or "")
+        lowered_type = ntype.lower()
+        if lowered_type == "camera":
+            issues.append(f"{node} (camera)")
+            continue
+        if lowered_type in FORBIDDEN_LIGHT_SHAPE_TYPES or (lowered_type.endswith("light") and lowered_type not in ("lightlinker", "lightlist")):
+            issues.append(f"{node} ({ntype})")
+            continue
+        if not allow_preview_names and PREVIEW_NAME_PATTERNS.search(node):
+            issues.append(f"{node} (预览辅助命名)")
+    return issues
+
+
+def _transform_point_by_row_matrix(point3, mat16):
+    """按 Maya 行主序 4x4 矩阵（v' = v * M）将局部三维点变换到目标空间。"""
+    px, py, pz = float(point3[0]), float(point3[1]), float(point3[2])
+    return [
+        px * mat16[0] + py * mat16[4] + pz * mat16[8] + mat16[12],
+        px * mat16[1] + py * mat16[5] + pz * mat16[9] + mat16[13],
+        px * mat16[2] + py * mat16[6] + pz * mat16[10] + mat16[14],
+    ]
+
+
+def _matrix_to_translation_and_quaternion(mat16):
+    """从 Maya 行主序 4x4 变换矩阵提取平移向量与去除缩放后的单位四元数 [qx, qy, qz, qw]。"""
+    translation = [float(mat16[12]), float(mat16[13]), float(mat16[14])]
+    r0 = [float(mat16[0]), float(mat16[1]), float(mat16[2])]
+    r1 = [float(mat16[4]), float(mat16[5]), float(mat16[6])]
+    r2 = [float(mat16[8]), float(mat16[9]), float(mat16[10])]
+
+    def _norm(vec):
+        return math.sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2])
+
+    s0, s1, s2 = _norm(r0), _norm(r1), _norm(r2)
+    if s0 < 1e-10 or s1 < 1e-10 or s2 < 1e-10:
+        return translation, [0.0, 0.0, 0.0, 1.0]
+    x_axis = [r0[0] / s0, r0[1] / s0, r0[2] / s0]
+    y_axis = [r1[0] / s1, r1[1] / s1, r1[2] / s1]
+    z_axis = [r2[0] / s2, r2[1] / s2, r2[2] / s2]
+    # 若存在负缩放镜像，修正第三轴手性以提取合法正交旋转矩阵
+    det = (
+        x_axis[0] * (y_axis[1] * z_axis[2] - y_axis[2] * z_axis[1])
+        - x_axis[1] * (y_axis[0] * z_axis[2] - y_axis[2] * z_axis[0])
+        + x_axis[2] * (y_axis[0] * z_axis[1] - y_axis[1] * z_axis[0])
+    )
+    if det < 0.0:
+        z_axis = [-z_axis[0], -z_axis[1], -z_axis[2]]
+
+    # 行主序基向量转列主序旋转矩阵元素 M_ij（供标准 Shepperd 四元数公式使用）
+    m00, m01, m02 = x_axis[0], y_axis[0], z_axis[0]
+    m10, m11, m12 = x_axis[1], y_axis[1], z_axis[1]
+    m20, m21, m22 = x_axis[2], y_axis[2], z_axis[2]
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (m21 - m12) / s
+        qy = (m02 - m20) / s
+        qz = (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        s = math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        qw = (m21 - m12) / s
+        qx = 0.25 * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+    elif m11 > m22:
+        s = math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        qw = (m02 - m20) / s
+        qx = (m01 + m10) / s
+        qy = 0.25 * s
+        qz = (m12 + m21) / s
+    else:
+        s = math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        qw = (m10 - m01) / s
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = 0.25 * s
+    q_len = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if q_len < 1e-12:
+        return translation, [0.0, 0.0, 0.0, 1.0]
+    return translation, [qx / q_len, qy / q_len, qz / q_len, qw / q_len]
+
+
+def _quat_dot(q1, q2):
+    return float(q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3])
+
+
+def _quat_angle_deg(q1, q2):
+    clamped = min(1.0, max(0.0, abs(_quat_dot(q1, q2))))
+    return math.degrees(2.0 * math.acos(clamped))
+
+
+def _dist3(a, b):
+    dx, dy, dz = a[0] - b[0], a[1] - b[1], a[2] - b[2]
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def _rotate_order_name(node):
+    if cmds.objExists(f"{node}.rotateOrder"):
+        try:
+            idx = int(cmds.getAttr(f"{node}.rotateOrder"))
+            if 0 <= idx < len(ROTATE_ORDER_NAMES):
+                return ROTATE_ORDER_NAMES[idx]
+        except Exception:
+            pass
+    return "xyz"
+
+
+def _get_time_info(payload):
+    """查询时间轴、播放范围、帧率以及可选的音游 BPM 节拍帧映射。"""
+    unit = cmds.currentUnit(query=True, time=True)
+    fps = _parse_time_unit_fps(unit)
+    current = float(cmds.currentTime(query=True))
+    play_min = float(cmds.playbackOptions(query=True, minTime=True))
+    play_max = float(cmds.playbackOptions(query=True, maxTime=True))
+    anim_start = float(cmds.playbackOptions(query=True, animationStartTime=True))
+    anim_end = float(cmds.playbackOptions(query=True, animationEndTime=True))
+    play_speed = float(cmds.playbackOptions(query=True, playbackSpeed=True))
+    result = {
+        "currentTime": current,
+        "timeUnit": unit,
+        "fps": fps,
+        "playbackMin": play_min,
+        "playbackMax": play_max,
+        "animationStart": anim_start,
+        "animationEnd": anim_end,
+        "playbackSpeed": play_speed,
+    }
+    if payload.get("bpm") is not None:
+        bpm = _finite_number(payload["bpm"], "bpm", minimum=1.0, maximum=999.0)
+        beats_per_bar = payload.get("beats_per_bar", 4)
+        if not isinstance(beats_per_bar, int) or isinstance(beats_per_bar, bool) or not 1 <= beats_per_bar <= 32:
+            raise BridgeError("beats_per_bar 必须是 1 到 32 的整数。")
+        beat_start_frame = _finite_number(payload.get("beat_origin_frame", play_min), "beat_origin_frame")
+        frames_per_beat = (fps * 60.0) / bpm
+        frames_per_bar = frames_per_beat * beats_per_bar
+        beat_markers = []
+        beat_index = 0
+        while beat_index < 2000:
+            exact_frame = beat_start_frame + beat_index * frames_per_beat
+            if exact_frame > play_max + 1e-6:
+                break
+            if exact_frame >= play_min - 1e-6:
+                beat_markers.append({
+                    "beatIndex": beat_index,
+                    "bar": (beat_index // beats_per_bar) + 1,
+                    "beatInBar": (beat_index % beats_per_bar) + 1,
+                    "exactFrame": round(exact_frame, 4),
+                    "nearestFrame": int(round(exact_frame)),
+                })
+            beat_index += 1
+        result["rhythmGrid"] = {
+            "bpm": bpm,
+            "beatsPerBar": beats_per_bar,
+            "beatOriginFrame": beat_start_frame,
+            "framesPerBeat": round(frames_per_beat, 6),
+            "framesPerBar": round(frames_per_bar, 6),
+            "beatMarkers": beat_markers,
+        }
+    return result
+
+
+def _set_time_info(payload):
+    """修改当前帧、播放滑块起止区间或场景帧率（包裹在单步 Undo Chunk 中）。"""
+    has_any = any(
+        key in payload
+        for key in ("current_time", "playback_min", "playback_max", "animation_start", "animation_end", "fps")
+    )
+    if not has_any:
+        raise BridgeError("请至少提供 current_time、playback_min、playback_max、animation_start、animation_end 或 fps 之一。")
+    update_keys = payload.get("update_animation_keys", False)
+    if not isinstance(update_keys, bool):
+        raise BridgeError("update_animation_keys 必须是布尔值。")
+
+    p_min = _finite_number(payload["playback_min"], "playback_min") if "playback_min" in payload else None
+    p_max = _finite_number(payload["playback_max"], "playback_max") if "playback_max" in payload else None
+    a_start = _finite_number(payload["animation_start"], "animation_start") if "animation_start" in payload else None
+    a_end = _finite_number(payload["animation_end"], "animation_end") if "animation_end" in payload else None
+    c_time = _finite_number(payload["current_time"], "current_time") if "current_time" in payload else None
+    target_unit = _fps_to_maya_unit(payload["fps"]) if "fps" in payload else None
+
+    cur_p_min = float(cmds.playbackOptions(query=True, minTime=True))
+    cur_p_max = float(cmds.playbackOptions(query=True, maxTime=True))
+    eff_min = p_min if p_min is not None else cur_p_min
+    eff_max = p_max if p_max is not None else cur_p_max
+    if eff_min > eff_max:
+        raise BridgeError("playback_min 不能大于 playback_max。")
+    if a_start is not None and a_end is not None and a_start > a_end:
+        raise BridgeError("animation_start 不能大于 animation_end。")
+
+    with _atomic_undo_chunk("MayaCodexBridgeSetTimeInfo") as state:
+        state["mutated"] = True
+        if target_unit is not None:
+            cmds.currentUnit(time=target_unit, updateAnimation=update_keys)
+        playback_kwargs = {}
+        if p_min is not None:
+            playback_kwargs["minTime"] = p_min
+        if p_max is not None:
+            playback_kwargs["maxTime"] = p_max
+        if a_start is not None:
+            playback_kwargs["animationStartTime"] = a_start
+        if a_end is not None:
+            playback_kwargs["animationEndTime"] = a_end
+        if playback_kwargs:
+            cmds.playbackOptions(**playback_kwargs)
+        if c_time is not None:
+            cmds.currentTime(c_time, edit=True, update=True)
+    return _get_time_info({})
+
+
+def _connected_anim_curves(node, attribute=None):
+    """获取节点或特定属性上直接或通过 animBlendNode 连接的 animCurve 节点。"""
+    target = f"{node}.{attribute}" if attribute else node
+    direct = cmds.listConnections(target, source=True, destination=False, type="animCurve") or []
+    if direct:
+        return sorted(set(direct))
+    # 兼容使用了 Animation Layer (animBlendNode*) 的控制器属性
+    history = cmds.listHistory(target, pruneDagObjects=True) or []
+    curves = cmds.ls(history, type="animCurve") or []
+    return sorted(set(curves))
+
+
+def _node_constraints(node):
+    """查询驱动或关联到当前节点的约束与 IK 句柄。"""
+    constraint_types = (
+        "parentConstraint",
+        "orientConstraint",
+        "pointConstraint",
+        "aimConstraint",
+        "scaleConstraint",
+        "poleVectorConstraint",
+        "ikHandle",
+    )
+    found = set()
+    for ctype in constraint_types:
+        incoming = cmds.listConnections(node, source=True, destination=False, type=ctype) or []
+        found.update(incoming)
+    return sorted(found)
+
+
+def _list_rig_controls(payload):
+    """扫描场景或指定根节点下的 NURBS 控制器曲线与骨骼链，返回旋转顺序、可动画通道与约束状态。"""
+    root = payload.get("root")
+    namespace = payload.get("namespace")
+    include_joints = payload.get("include_joints", True)
+    include_nurbs = payload.get("include_nurbs_controls", True)
+    only_animated = payload.get("only_animated", False)
+    limit = payload.get("limit", 300)
+
+    for bname, bval in (
+        ("include_joints", include_joints),
+        ("include_nurbs_controls", include_nurbs),
+        ("only_animated", only_animated),
+    ):
+        if not isinstance(bval, bool):
+            raise BridgeError(f"{bname} 必须是布尔值。")
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
+        raise BridgeError("limit 必须是 1 到 1000 的整数。")
+    if namespace is not None and (not isinstance(namespace, str) or not namespace.strip()):
+        raise BridgeError("namespace 必须是非空字符串。")
+    ns_prefix = f"{namespace.strip().strip(':')}:" if namespace else None
+
+    root_long = _existing_transform(root, "root 节点") if root is not None else None
+
+    nurbs_transforms = set()
+    if include_nurbs:
+        for shape in cmds.ls(type="nurbsCurve", long=True, noIntermediate=True) or []:
+            parents = cmds.listRelatives(shape, parent=True, fullPath=True) or []
+            if parents:
+                nurbs_transforms.add(parents[0])
+
+    joint_nodes = set()
+    if include_joints:
+        for jnt in cmds.ls(type="joint", long=True) or []:
+            joint_nodes.add(jnt)
+
+    candidates = sorted(nurbs_transforms | joint_nodes)
+    entries = []
+    for node in candidates:
+        if root_long and not (node == root_long or node.startswith(f"{root_long}|")):
+            continue
+        short_name = node.rsplit("|", 1)[-1]
+        if ns_prefix and not short_name.startswith(ns_prefix):
+            continue
+        keyable = cmds.listAttr(node, keyable=True) or []
+        animated_attrs = [attr for attr in keyable if _connected_anim_curves(node, attr)]
+        if only_animated and not animated_attrs:
+            continue
+        parents = cmds.listRelatives(node, parent=True, fullPath=True) or []
+        world_pos = [float(v) for v in (cmds.xform(node, query=True, worldSpace=True, translation=True) or [0.0, 0.0, 0.0])]
+        kind = "nurbsControl" if node in nurbs_transforms else ("joint" if node in joint_nodes else "transform")
+        entries.append({
+            "node": node,
+            "shortName": short_name,
+            "kind": kind,
+            "parent": parents[0] if parents else None,
+            "rotateOrder": _rotate_order_name(node),
+            "keyableAttributes": keyable,
+            "animatedAttributes": animated_attrs,
+            "constraints": _node_constraints(node),
+            "worldPosition": world_pos,
+        })
+        if len(entries) >= limit:
+            break
+    return {
+        "totalMatched": len(entries),
+        "limit": limit,
+        "root": root_long,
+        "namespace": namespace,
+        "controls": entries,
+    }
+
+
+def _resolve_target_objects(payload, key="objects", allow_selection=True, label="控制器或关节"):
+    """解析请求中的对象数组，必要时回退到当前选中对象。"""
+    raw = payload.get(key)
+    if raw is None:
+        if not allow_selection:
+            raise BridgeError(f"必须明确提供 {key} 数组。")
+        selected = cmds.ls(selection=True, long=True) or []
+        if not selected:
+            raise BridgeError(f"未提供 {key} 且当前 Maya 未选中任何{label}。")
+        return [_existing_transform(item, label) for item in selected]
+    if not isinstance(raw, list) or not raw:
+        raise BridgeError(f"{key} 必须是至少包含一项的非空数组。")
+    return [_existing_transform(item, label) for item in raw]
+
+
+def _query_attr_metadata(node, attr):
+    """安全查询单个属性的当前值、默认值、类型、锁定与上下限信息。"""
+    plug = f"{node}.{attr}"
+    if not cmds.objExists(plug):
+        return None
+    try:
+        val = cmds.getAttr(plug)
+    except Exception:
+        return None
+    if isinstance(val, list) and len(val) == 1 and isinstance(val[0], (tuple, list)):
+        val = list(val[0])
+    try:
+        attr_type = cmds.getAttr(plug, type=True)
+    except Exception:
+        attr_type = "unknown"
+    locked = False
+    keyable = False
+    try:
+        locked = bool(cmds.getAttr(plug, lock=True))
+        keyable = bool(cmds.getAttr(plug, keyable=True))
+    except Exception:
+        pass
+    default_val = None
+    min_val = None
+    max_val = None
+    if hasattr(cmds, "attributeQuery"):
+        try:
+            defaults = cmds.attributeQuery(attr, node=node, listDefault=True)
+            if defaults:
+                default_val = defaults[0] if len(defaults) == 1 else list(defaults)
+        except Exception:
+            pass
+        try:
+            if cmds.attributeQuery(attr, node=node, minExists=True):
+                mins = cmds.attributeQuery(attr, node=node, minimum=True)
+                if mins:
+                    min_val = float(mins[0])
+            if cmds.attributeQuery(attr, node=node, maxExists=True):
+                maxs = cmds.attributeQuery(attr, node=node, maximum=True)
+                if maxs:
+                    max_val = float(maxs[0])
+        except Exception:
+            pass
+    incoming = _incoming_connection(plug)
+    curves = _connected_anim_curves(node, attr)
+    return {
+        "name": attr,
+        "type": attr_type,
+        "value": val,
+        "defaultValue": default_val,
+        "locked": locked,
+        "keyable": keyable,
+        "min": min_val,
+        "max": max_val,
+        "incomingConnection": incoming,
+        "animCurves": curves,
+    }
+
+
+def _get_channel_attributes(payload):
+    """读取控制器/关节在当前或指定帧的可动画通道详情、局部/世界空间变换及四元数。"""
+    objects = _resolve_target_objects(payload, allow_selection=True)
+    frame = payload.get("frame")
+    if frame is not None:
+        frame = _finite_number(frame, "frame")
+    include_non_keyable = payload.get("include_non_keyable", False)
+    if not isinstance(include_non_keyable, bool):
+        raise BridgeError("include_non_keyable 必须是布尔值。")
+
+    results = []
+    with _without_undo_and_restore_time(frame):
+        eval_frame = float(cmds.currentTime(query=True)) if hasattr(cmds, "currentTime") else (frame or 0.0)
+        for obj in objects:
+            attrs = list(cmds.listAttr(obj, keyable=True) or [])
+            cb_attrs = cmds.listAttr(obj, channelBox=True) or []
+            for item in cb_attrs:
+                if item not in attrs:
+                    attrs.append(item)
+            if include_non_keyable:
+                for item in cmds.listAttr(obj, userDefined=True) or []:
+                    if item not in attrs:
+                        attrs.append(item)
+            channel_entries = []
+            for attr in attrs:
+                meta = _query_attr_metadata(obj, attr)
+                if meta is not None:
+                    channel_entries.append(meta)
+            world_mat = _matrix_values(cmds.getAttr(f"{obj}.worldMatrix[0]"), f"{obj}.worldMatrix[0]")
+            local_mat = _matrix_values(cmds.getAttr(f"{obj}.matrix"), f"{obj}.matrix")
+            world_pos, world_quat = _matrix_to_translation_and_quaternion(world_mat)
+            local_pos, local_quat = _matrix_to_translation_and_quaternion(local_mat)
+            results.append({
+                "object": obj,
+                "shortName": obj.rsplit("|", 1)[-1],
+                "rotateOrder": _rotate_order_name(obj),
+                "worldPosition": world_pos,
+                "worldQuaternion": world_quat,
+                "localPosition": local_pos,
+                "localQuaternion": local_quat,
+                "channels": channel_entries,
+            })
+    return {"frame": eval_frame, "objects": results}
+
+
+def _validate_writable_plug(node, attr):
+    """确认属性存在、未锁定且没有被非动画曲线/非动画层的外部约束硬锁占用。"""
+    if not isinstance(attr, str) or not SAFE_NAME.fullmatch(attr):
+        raise BridgeError(f"属性名称不合法：{attr!r}")
+    plug = f"{node}.{attr}"
+    if not cmds.objExists(plug):
+        raise BridgeError(f"属性不存在：{plug}")
+    try:
+        if cmds.getAttr(plug, lock=True):
+            raise BridgeError(f"属性已锁定，拒绝修改：{plug}")
+    except BridgeError:
+        raise
+    except Exception:
+        pass
+    incoming = _incoming_connection(plug)
+    if incoming:
+        src_node = incoming.split(".", 1)[0]
+        if cmds.objExists(src_node):
+            src_type = str(cmds.nodeType(src_node) or "")
+            if not (src_type.startswith("animCurve") or src_type.startswith("animBlendNode")):
+                raise BridgeError(f"属性 {plug} 当前受 {src_node} ({src_type}) 驱动，拒绝直接改写。")
+    return plug
+
+
+def _set_attributes(payload):
+    """批量修改控制器/关节的可动画通道或一键恢复默认值，可选同时落关键帧（单步 Undo Chunk）。"""
+    edits = payload.get("edits")
+    if not isinstance(edits, list) or not edits:
+        raise BridgeError("edits 必须是至少包含一项的非空数组。")
+    frame = payload.get("frame")
+    if frame is not None:
+        frame = _finite_number(frame, "frame")
+    set_key = payload.get("set_keyframe", False)
+    if not isinstance(set_key, bool):
+        raise BridgeError("set_keyframe 必须是布尔值。")
+
+    validated_plan = []
+    for index, item in enumerate(edits):
+        if not isinstance(item, dict):
+            raise BridgeError(f"edits[{index}] 必须是对象。")
+        obj = _existing_transform(item.get("object"), f"edits[{index}].object")
+        attr_map = item.get("attributes") or {}
+        reset_list = item.get("reset_to_default") or []
+        if not isinstance(attr_map, dict):
+            raise BridgeError(f"edits[{index}].attributes 必须是键值对象。")
+        if not isinstance(reset_list, list):
+            raise BridgeError(f"edits[{index}].reset_to_default 必须是属性名数组。")
+        if not attr_map and not reset_list:
+            raise BridgeError(f"edits[{index}] 必须提供 attributes 或 reset_to_default。")
+        op_items = []
+        for reset_attr in reset_list:
+            plug = _validate_writable_plug(obj, reset_attr)
+            default_val = 0.0
+            if hasattr(cmds, "attributeQuery"):
+                defaults = cmds.attributeQuery(reset_attr, node=obj, listDefault=True) or [0.0]
+                default_val = defaults[0]
+            op_items.append((reset_attr, plug, default_val))
+        for attr_name, raw_val in attr_map.items():
+            plug = _validate_writable_plug(obj, attr_name)
+            if isinstance(raw_val, bool):
+                parsed_val = bool(raw_val)
+            elif isinstance(raw_val, (int, float)):
+                parsed_val = _finite_number(raw_val, f"{obj}.{attr_name}")
+            else:
+                raise BridgeError(f"属性 {plug} 仅支持数值或布尔值：{raw_val!r}")
+            op_items.append((attr_name, plug, parsed_val))
+        validated_plan.append((obj, op_items))
+
+    applied = []
+    with _atomic_undo_chunk("MayaCodexBridgeSetAttributes") as state:
+        state["mutated"] = True
+        if frame is not None:
+            cmds.currentTime(frame, edit=True, update=True)
+        for obj, op_items in validated_plan:
+            changed_attrs = {}
+            for attr_name, plug, target_val in op_items:
+                cmds.setAttr(plug, target_val)
+                if set_key:
+                    key_kwargs = {"attribute": attr_name}
+                    if frame is not None:
+                        key_kwargs["time"] = (frame, frame)
+                    cmds.setKeyframe(obj, **key_kwargs)
+                changed_attrs[attr_name] = cmds.getAttr(plug)
+            applied.append({"object": obj, "changed": changed_attrs, "keyframed": set_key})
+    return {"frame": float(cmds.currentTime(query=True)) if hasattr(cmds, "currentTime") else frame, "applied": applied}
+
+
+def _validate_tangent_name(name, label):
+    if name is None:
+        return None
+    if not isinstance(name, str) or name not in VALID_TANGENT_TYPES:
+        raise BridgeError(f"{label} 必须是以下切线类型之一：{sorted(VALID_TANGENT_TYPES)}")
+    return name
+
+
+def _get_keyframes(payload):
+    """查询指定对象与属性在帧区间内的全部关键帧时刻、数值及进出切线类型。"""
+    objects = _resolve_target_objects(payload, allow_selection=True)
+    attributes = payload.get("attributes")
+    if attributes is not None:
+        if not isinstance(attributes, list) or not attributes or any(not isinstance(a, str) for a in attributes):
+            raise BridgeError("attributes 必须是非空字符串数组。")
+    frame_start = _finite_number(payload["frame_start"], "frame_start") if "frame_start" in payload and payload["frame_start"] is not None else None
+    frame_end = _finite_number(payload["frame_end"], "frame_end") if "frame_end" in payload and payload["frame_end"] is not None else None
+    if frame_start is not None and frame_end is not None and frame_start > frame_end:
+        raise BridgeError("frame_start 不能大于 frame_end。")
+    time_range = (frame_start, frame_end) if (frame_start is not None and frame_end is not None) else None
+
+    object_results = []
+    for obj in objects:
+        target_attrs = attributes if attributes is not None else (cmds.listAttr(obj, keyable=True) or [])
+        tracks = []
+        for attr in target_attrs:
+            plug = f"{obj}.{attr}"
+            if not cmds.objExists(plug):
+                continue
+            kf_kwargs = {"query": True, "timeChange": True, "valueChange": True}
+            kt_kwargs = {"query": True, "inTangentType": True, "outTangentType": True}
+            if time_range is not None:
+                kf_kwargs["time"] = time_range
+                kt_kwargs["time"] = time_range
+            raw_tv = cmds.keyframe(plug, **kf_kwargs) or []
+            if not raw_tv:
+                continue
+            in_tans = cmds.keyTangent(plug, **kt_kwargs) or []
+            # Maya keyframe 同时查询 timeChange 与 valueChange 时返回 [t0, v0, t1, v1, ...]
+            keys = []
+            pair_count = len(raw_tv) // 2
+            for idx in range(pair_count):
+                in_tan = in_tans[idx * 2] if len(in_tans) >= (idx + 1) * 2 else None
+                out_tan = in_tans[idx * 2 + 1] if len(in_tans) >= (idx + 1) * 2 else None
+                keys.append({
+                    "time": float(raw_tv[idx * 2]),
+                    "value": float(raw_tv[idx * 2 + 1]),
+                    "inTangentType": in_tan,
+                    "outTangentType": out_tan,
+                })
+            tracks.append({"attribute": attr, "keyCount": len(keys), "keys": keys})
+        object_results.append({"object": obj, "trackCount": len(tracks), "tracks": tracks})
+    return {"objects": object_results}
+
+
+def _set_keyframes(payload):
+    """支持多对象、多属性、多时刻批量打关键帧并设置切线类型（原子级单步 Undo Chunk）。"""
+    keyframes = payload.get("keyframes")
+    if not isinstance(keyframes, list) or not 1 <= len(keyframes) <= 10000:
+        raise BridgeError("keyframes 必须包含 1 到 10000 条关键帧定义。")
+    default_in = _validate_tangent_name(payload.get("default_in_tangent"), "default_in_tangent")
+    default_out = _validate_tangent_name(payload.get("default_out_tangent"), "default_out_tangent")
+
+    parsed = []
+    for index, entry in enumerate(keyframes):
+        if not isinstance(entry, dict):
+            raise BridgeError(f"keyframes[{index}] 必须是对象。")
+        obj = _existing_transform(entry.get("object"), f"keyframes[{index}].object")
+        attr = entry.get("attribute")
+        plug = _validate_writable_plug(obj, attr)
+        time_val = _finite_number(entry.get("time"), f"keyframes[{index}].time")
+        val = entry.get("value")
+        if isinstance(val, bool):
+            num_val = 1.0 if val else 0.0
+        else:
+            num_val = _finite_number(val, f"keyframes[{index}].value")
+        in_tan = _validate_tangent_name(entry.get("in_tangent", default_in), f"keyframes[{index}].in_tangent")
+        out_tan = _validate_tangent_name(entry.get("out_tangent", default_out), f"keyframes[{index}].out_tangent")
+        parsed.append((obj, attr, plug, time_val, num_val, in_tan, out_tan))
+
+    with _atomic_undo_chunk("MayaCodexBridgeSetKeyframes") as state:
+        state["mutated"] = True
+        for obj, attr, plug, time_val, num_val, in_tan, out_tan in parsed:
+            cmds.setKeyframe(obj, attribute=attr, time=(time_val, time_val), value=num_val)
+            if in_tan or out_tan:
+                tan_kwargs = {"edit": True, "time": (time_val, time_val)}
+                if in_tan:
+                    # Maya keyTangent 使用 step 表示阶梯出切线，inTangentType 若为 step 自动归一为 clamped/flat
+                    tan_kwargs["inTangentType"] = "clamped" if in_tan == "step" else in_tan
+                if out_tan:
+                    tan_kwargs["outTangentType"] = out_tan
+                cmds.keyTangent(plug, **tan_kwargs)
+        if hasattr(cmds, "currentTime"):
+            cmds.currentTime(float(cmds.currentTime(query=True)), edit=True, update=True)
+
+    touched_objects = sorted({item[0] for item in parsed})
+    return {
+        "keyframeCount": len(parsed),
+        "touchedObjects": touched_objects,
+    }
+
+
+def _delete_keyframes(payload):
+    """在明确限定的对象与帧区间内删除关键帧（拒绝无边界全场景清理）。"""
+    objects = _resolve_target_objects(payload, allow_selection=False)
+    frame_start = _finite_number(payload.get("frame_start"), "frame_start")
+    frame_end = _finite_number(payload.get("frame_end"), "frame_end")
+    if frame_start > frame_end:
+        raise BridgeError("frame_start 不能大于 frame_end。")
+    attributes = payload.get("attributes")
+    if attributes is not None:
+        if not isinstance(attributes, list) or not attributes or any(not isinstance(a, str) for a in attributes):
+            raise BridgeError("attributes 必须是非空字符串数组。")
+
+    deleted_summary = []
+    with _atomic_undo_chunk("MayaCodexBridgeDeleteKeyframes") as state:
+        state["mutated"] = True
+        for obj in objects:
+            if attributes is not None:
+                for attr in attributes:
+                    plug = _validate_writable_plug(obj, attr)
+                    count = cmds.cutKey(plug, time=(frame_start, frame_end), clear=True) or 0
+                    deleted_summary.append({"target": plug, "deletedKeys": int(count)})
+            else:
+                count = cmds.cutKey(obj, time=(frame_start, frame_end), clear=True) or 0
+                deleted_summary.append({"target": obj, "deletedKeys": int(count)})
+        if hasattr(cmds, "currentTime"):
+            cmds.currentTime(float(cmds.currentTime(query=True)), edit=True, update=True)
+    return {
+        "frameRange": [frame_start, frame_end],
+        "results": deleted_summary,
+    }
+
+
+def _read_single_anim_curve(curve):
+    """读取单条 animCurve 节点的完整切线、角度、权重和前后循环（Infinity）配置。"""
+    times = cmds.keyframe(curve, query=True, timeChange=True) or []
+    values = cmds.keyframe(curve, query=True, valueChange=True) or []
+    in_types = cmds.keyTangent(curve, query=True, inTangentType=True) or []
+    out_types = cmds.keyTangent(curve, query=True, outTangentType=True) or []
+    in_angles = cmds.keyTangent(curve, query=True, inAngle=True) or []
+    out_angles = cmds.keyTangent(curve, query=True, outAngle=True) or []
+    in_weights = cmds.keyTangent(curve, query=True, inWeight=True) or []
+    out_weights = cmds.keyTangent(curve, query=True, outWeight=True) or []
+    locks = cmds.keyTangent(curve, query=True, lock=True) or []
+    weighted = cmds.keyTangent(curve, query=True, weightedTangents=True)
+    is_weighted = bool(weighted[0]) if isinstance(weighted, list) and weighted else bool(weighted)
+
+    pre_inf = "constant"
+    post_inf = "constant"
+    for attr_name, target_var in (("preInfinity", "pre"), ("postInfinity", "post")):
+        if cmds.objExists(f"{curve}.{attr_name}"):
+            try:
+                inf_val = cmds.getAttr(f"{curve}.{attr_name}", asString=True)
+                if target_var == "pre":
+                    pre_inf = str(inf_val)
+                else:
+                    post_inf = str(inf_val)
+            except Exception:
+                pass
+
+    keys = []
+    for idx, t_val in enumerate(times):
+        keys.append({
+            "time": float(t_val),
+            "value": float(values[idx]) if idx < len(values) else 0.0,
+            "inTangentType": in_types[idx] if idx < len(in_types) else None,
+            "outTangentType": out_types[idx] if idx < len(out_types) else None,
+            "inAngle": float(in_angles[idx]) if idx < len(in_angles) else 0.0,
+            "outAngle": float(out_angles[idx]) if idx < len(out_angles) else 0.0,
+            "inWeight": float(in_weights[idx]) if idx < len(in_weights) else 1.0,
+            "outWeight": float(out_weights[idx]) if idx < len(out_weights) else 1.0,
+            "lock": bool(locks[idx]) if idx < len(locks) else True,
+        })
+    return {
+        "curve": curve,
+        "curveType": cmds.nodeType(curve),
+        "preInfinity": pre_inf,
+        "postInfinity": post_inf,
+        "weightedTangents": is_weighted,
+        "keyCount": len(keys),
+        "keys": keys,
+    }
+
+
+def _get_anim_curves(payload):
+    """读取指定对象的 Graph Editor 动画曲线详情（切线类型、角度、权重与循环模式）。"""
+    objects = _resolve_target_objects(payload, allow_selection=True)
+    attributes = payload.get("attributes")
+    if attributes is not None:
+        if not isinstance(attributes, list) or not attributes or any(not isinstance(a, str) for a in attributes):
+            raise BridgeError("attributes 必须是非空字符串数组。")
+
+    results = []
+    for obj in objects:
+        target_attrs = attributes if attributes is not None else (cmds.listAttr(obj, keyable=True) or [])
+        attr_curves = []
+        for attr in target_attrs:
+            curves = _connected_anim_curves(obj, attr)
+            if not curves:
+                continue
+            attr_curves.append({
+                "attribute": attr,
+                "curves": [_read_single_anim_curve(c) for c in curves],
+            })
+        results.append({"object": obj, "attributes": attr_curves})
+    return {"objects": results}
+
+
+def _set_anim_curve_tangents(payload):
+    """精细调整 Graph Editor 曲线进出切线、断裂权重/角度以及前后循环（pre/postInfinity）模式。"""
+    objects = _resolve_target_objects(payload, allow_selection=False)
+    attributes = payload.get("attributes")
+    if not isinstance(attributes, list) or not attributes or any(not isinstance(a, str) for a in attributes):
+        raise BridgeError("attributes 必须是非空属性名称数组。")
+
+    in_tan = _validate_tangent_name(payload.get("in_tangent_type"), "in_tangent_type")
+    out_tan = _validate_tangent_name(payload.get("out_tangent_type"), "out_tangent_type")
+    in_angle = _finite_number(payload["in_angle"], "in_angle", -89.9, 89.9) if "in_angle" in payload and payload["in_angle"] is not None else None
+    out_angle = _finite_number(payload["out_angle"], "out_angle", -89.9, 89.9) if "out_angle" in payload and payload["out_angle"] is not None else None
+    in_weight = _finite_number(payload["in_weight"], "in_weight", 0.0001, 1000.0) if "in_weight" in payload and payload["in_weight"] is not None else None
+    out_weight = _finite_number(payload["out_weight"], "out_weight", 0.0001, 1000.0) if "out_weight" in payload and payload["out_weight"] is not None else None
+    lock_tangents = payload.get("lock_tangents")
+    weighted_tangents = payload.get("weighted_tangents")
+    if lock_tangents is not None and not isinstance(lock_tangents, bool):
+        raise BridgeError("lock_tangents 必须是布尔值。")
+    if weighted_tangents is not None and not isinstance(weighted_tangents, bool):
+        raise BridgeError("weighted_tangents 必须是布尔值。")
+
+    pre_inf = payload.get("pre_infinity")
+    post_inf = payload.get("post_infinity")
+    if pre_inf is not None and pre_inf not in VALID_INFINITY_TYPES:
+        raise BridgeError(f"pre_infinity 必须是 {sorted(VALID_INFINITY_TYPES)} 之一。")
+    if post_inf is not None and post_inf not in VALID_INFINITY_TYPES:
+        raise BridgeError(f"post_infinity 必须是 {sorted(VALID_INFINITY_TYPES)} 之一。")
+
+    frame_start = _finite_number(payload["frame_start"], "frame_start") if "frame_start" in payload and payload["frame_start"] is not None else None
+    frame_end = _finite_number(payload["frame_end"], "frame_end") if "frame_end" in payload and payload["frame_end"] is not None else None
+    if frame_start is not None and frame_end is not None and frame_start > frame_end:
+        raise BridgeError("frame_start 不能大于 frame_end。")
+    time_range = (frame_start, frame_end) if (frame_start is not None and frame_end is not None) else None
+
+    updated = []
+    with _atomic_undo_chunk("MayaCodexBridgeSetCurveTangents") as state:
+        state["mutated"] = True
+        for obj in objects:
+            for attr in attributes:
+                plug = _validate_writable_plug(obj, attr)
+                curves = _connected_anim_curves(obj, attr)
+                if not curves:
+                    continue
+                for curve in curves:
+                    if weighted_tangents is not None:
+                        cmds.keyTangent(curve, edit=True, weightedTangents=weighted_tangents)
+                    if lock_tangents is not None:
+                        lt_kwargs = {"edit": True, "lock": lock_tangents}
+                        if time_range is not None:
+                            lt_kwargs["time"] = time_range
+                        cmds.keyTangent(curve, **lt_kwargs)
+                    edit_kwargs = {"edit": True}
+                    if time_range is not None:
+                        edit_kwargs["time"] = time_range
+                    if in_tan is not None:
+                        edit_kwargs["inTangentType"] = "clamped" if in_tan == "step" else in_tan
+                    if out_tan is not None:
+                        edit_kwargs["outTangentType"] = out_tan
+                    if in_angle is not None:
+                        edit_kwargs["inAngle"] = in_angle
+                    if out_angle is not None:
+                        edit_kwargs["outAngle"] = out_angle
+                    if in_weight is not None:
+                        edit_kwargs["inWeight"] = in_weight
+                    if out_weight is not None:
+                        edit_kwargs["outWeight"] = out_weight
+                    if len(edit_kwargs) > 1:
+                        cmds.keyTangent(curve, **edit_kwargs)
+                    if pre_inf is not None:
+                        cmds.setInfinity(curve, preInfinite=pre_inf)
+                    if post_inf is not None:
+                        cmds.setInfinity(curve, postInfinite=post_inf)
+                    updated.append({"object": obj, "attribute": attr, "curve": curve})
+        if hasattr(cmds, "currentTime"):
+            cmds.currentTime(float(cmds.currentTime(query=True)), edit=True, update=True)
+    return {"updatedCount": len(updated), "updated": updated}
+
+
+def _max_euler_jump(curves):
+    """计算一组旋转曲线相邻关键帧的最大欧拉角跳变幅度。"""
+    max_jump = 0.0
+    for curve in curves:
+        vals = cmds.keyframe(curve, query=True, valueChange=True) or []
+        for idx in range(1, len(vals)):
+            max_jump = max(max_jump, abs(float(vals[idx]) - float(vals[idx - 1])))
+    return round(max_jump, 4)
+
+
+def _euler_filter(payload):
+    """对指定控制器或骨骼的三轴旋转曲线执行 Euler Filter 滤波，消除烘焙/大角度旋转导致的 180°/360° 翻转跳帧。"""
+    objects = _resolve_target_objects(payload, allow_selection=False)
+    filtered_entries = []
+    with _atomic_undo_chunk("MayaCodexBridgeEulerFilter") as state:
+        state["mutated"] = True
+        for obj in objects:
+            rot_curves = []
+            for axis_attr in ("rotateX", "rotateY", "rotateZ"):
+                rot_curves.extend(_connected_anim_curves(obj, axis_attr))
+            rot_curves = sorted(set(rot_curves))
+            if not rot_curves:
+                filtered_entries.append({"object": obj, "filtered": False, "reason": "没有旋转动画曲线"})
+                continue
+            before_jump = _max_euler_jump(rot_curves)
+            cmds.filterCurve(*rot_curves, filter="euler")
+            after_jump = _max_euler_jump(rot_curves)
+            filtered_entries.append({
+                "object": obj,
+                "filtered": True,
+                "curves": rot_curves,
+                "maxJumpBeforeDeg": before_jump,
+                "maxJumpAfterDeg": after_jump,
+            })
+        if hasattr(cmds, "currentTime"):
+            cmds.currentTime(float(cmds.currentTime(query=True)), edit=True, update=True)
+    return {"results": filtered_entries}
+
+
+def _bake_animation(payload):
+    """将 IK/父子约束/驱动结果在指定帧区间烘焙为显式关键帧，并可选择烘焙后自动执行欧拉滤波。"""
+    objects = _resolve_target_objects(payload, allow_selection=False)
+    frame_start = _finite_number(payload.get("frame_start"), "frame_start")
+    frame_end = _finite_number(payload.get("frame_end"), "frame_end")
+    if frame_start > frame_end:
+        raise BridgeError("frame_start 不能大于 frame_end。")
+    sample_by = _finite_number(payload.get("sample_by", 1.0), "sample_by", minimum=0.01, maximum=60.0)
+    smart_bake = payload.get("smart_bake", False)
+    preserve_outside_keys = payload.get("preserve_outside_keys", True)
+    apply_euler_filter = payload.get("apply_euler_filter", True)
+    delete_constraints = payload.get("delete_constraints_after_bake", False)
+    for bname, bval in (
+        ("smart_bake", smart_bake),
+        ("preserve_outside_keys", preserve_outside_keys),
+        ("apply_euler_filter", apply_euler_filter),
+        ("delete_constraints_after_bake", delete_constraints),
+    ):
+        if not isinstance(bval, bool):
+            raise BridgeError(f"{bname} 必须是布尔值。")
+    attributes = payload.get("attributes")
+    if attributes is not None:
+        if not isinstance(attributes, list) or not attributes or any(not isinstance(a, str) for a in attributes):
+            raise BridgeError("attributes 必须是非空属性名称数组。")
+
+    deleted_constraints = []
+    with _atomic_undo_chunk("MayaCodexBridgeBakeAnimation") as state:
+        state["mutated"] = True
+        bake_kwargs = {
+            "simulation": True,
+            "time": (frame_start, frame_end),
+            "sampleBy": sample_by,
+            "preserveOutsideKeys": preserve_outside_keys,
+            "sparseAnimCurveBake": False,
+            "removeBakedAttributeFromLayer": False,
+            "bakeOnOverrideLayer": False,
+            "minimizeRotation": apply_euler_filter,
+        }
+        if smart_bake:
+            bake_kwargs["smart"] = True
+        if attributes:
+            bake_kwargs["attribute"] = attributes
+        cmds.bakeResults(objects, **bake_kwargs)
+        if apply_euler_filter:
+            for obj in objects:
+                rcurves = []
+                for axis_attr in ("rotateX", "rotateY", "rotateZ"):
+                    rcurves.extend(_connected_anim_curves(obj, axis_attr))
+                if rcurves:
+                    cmds.filterCurve(*sorted(set(rcurves)), filter="euler")
+        if delete_constraints:
+            for obj in objects:
+                for cnode in _node_constraints(obj):
+                    if cmds.objExists(cnode) and cmds.nodeType(cnode).endswith("Constraint"):
+                        cmds.delete(cnode)
+                        deleted_constraints.append(cnode)
+    return {
+        "bakedObjects": objects,
+        "frameRange": [frame_start, frame_end],
+        "sampleBy": sample_by,
+        "eulerFiltered": apply_euler_filter,
+        "deletedConstraints": sorted(set(deleted_constraints)),
+    }
+
+
+def _resolve_camera(camera_value):
+    """验证并返回相机的 (transform_long_path, shape_long_path)。"""
+    if not isinstance(camera_value, str) or not cmds.objExists(camera_value):
+        raise BridgeError(f"相机不存在：{camera_value}")
+    ntype = cmds.nodeType(camera_value)
+    if ntype == "camera":
+        shape = _long_node_name(camera_value)
+        parents = cmds.listRelatives(shape, parent=True, fullPath=True) or []
+        if not parents:
+            raise BridgeError(f"相机 shape 缺少父级 transform：{camera_value}")
+        return parents[0], shape
+    transform = _existing_transform(camera_value, "相机")
+    shapes = cmds.listRelatives(transform, shapes=True, noIntermediate=True, fullPath=True) or []
+    cam_shapes = [s for s in shapes if cmds.nodeType(s) == "camera"]
+    if not cam_shapes:
+        raise BridgeError(f"对象不包含 camera shape：{camera_value}")
+    return transform, cam_shapes[0]
+
+
+def _evaluate_tracked_point_spec(spec, index):
+    """在当前已刷新的帧状态下，解析追踪点规格（关节/局部偏移点如棒尖/变形网格顶点/世界坐标）并返回 (world_pos, world_quat, local_quat)。"""
+    if not isinstance(spec, dict):
+        raise BridgeError(f"追踪点定义 [{index}] 必须是对象。")
+    label = spec.get("label")
+    if not isinstance(label, str) or not label.strip():
+        raise BridgeError(f"追踪点定义 [{index}] 必须提供非空字符串 label。")
+    label = label.strip()
+
+    if "world_point" in spec and spec["world_point"] is not None:
+        wp = _number_vector(spec["world_point"], f"points[{index}].world_point")
+        return label, wp, None, None
+
+    if "mesh" in spec and spec["mesh"] is not None:
+        mesh_t = _mesh_transform(spec["mesh"], f"points[{index}].mesh")
+        v_idx = spec.get("vertex_index")
+        if not isinstance(v_idx, int) or isinstance(v_idx, bool) or v_idx < 0:
+            raise BridgeError(f"points[{index}].vertex_index 必须是非负整数。")
+        mesh_fn = _mesh_function(mesh_t)
+        pts = mesh_fn.getPoints(om2.MSpace.kWorld)
+        if v_idx >= len(pts):
+            raise BridgeError(f"顶点索引 {v_idx} 超出网格 {mesh_t} 顶点总数 {len(pts)}。")
+        pt = pts[v_idx]
+        return label, [float(pt.x), float(pt.y), float(pt.z)], None, None
+
+    obj = _existing_transform(spec.get("object"), f"points[{index}].object")
+    world_mat = _matrix_values(cmds.getAttr(f"{obj}.worldMatrix[0]"), f"{obj}.worldMatrix[0]")
+    local_mat = _matrix_values(cmds.getAttr(f"{obj}.matrix"), f"{obj}.matrix")
+    world_pos, world_quat = _matrix_to_translation_and_quaternion(world_mat)
+    _local_pos, local_quat = _matrix_to_translation_and_quaternion(local_mat)
+    if "local_offset" in spec and spec["local_offset"] is not None:
+        offset = _number_vector(spec["local_offset"], f"points[{index}].local_offset")
+        world_pos = _transform_point_by_row_matrix(offset, world_mat)
+    return label, world_pos, world_quat, local_quat
+
+
+def _project_world_point(world_pt, cam_inv_mat, cam_params, width, height):
+    """将世界三维坐标精确投影到 Maya 相机二维屏幕像素空间（遵循 Maya filmFit 画门裁切规则）。"""
+    cam_pt = _transform_point_by_row_matrix(world_pt, cam_inv_mat)
+    cx, cy, cz = cam_pt[0], cam_pt[1], cam_pt[2]
+    depth = -cz
+    img_aspect = float(width) / float(height)
+
+    if cam_params["isOrtho"]:
+        half_w = max(cam_params["orthoWidth"] * 0.5 * cam_params["overscan"], 1e-8)
+        half_h = max(half_w / img_aspect, 1e-8)
+        ndc_x = cx / half_w
+        ndc_y = cy / half_h
+        in_front = True
+        px_per_world_unit = float(width) / (2.0 * half_w)
+    else:
+        if depth <= 1e-6:
+            return {
+                "world": [round(v, 5) for v in world_pt],
+                "cameraSpace": [round(cx, 5), round(cy, 5), round(cz, 5)],
+                "depth": round(depth, 5),
+                "inFront": False,
+                "inFrustum": False,
+                "ndc": None,
+                "pixel": None,
+                "screenHorizontalZone": "behind_camera",
+                "pixelsPerLateralUnit": 0.0,
+            }
+        in_front = True
+        h_ap = cam_params["hApertureMm"]
+        v_ap = cam_params["vApertureMm"]
+        focal = max(cam_params["focalLengthMm"], 1e-4)
+        film_aspect = h_ap / max(v_ap, 1e-6)
+        fit = cam_params["filmFit"]
+        if fit == "horizontal" or (fit == "fill" and img_aspect > film_aspect) or (fit == "overscan" and img_aspect < film_aspect):
+            eff_h = h_ap
+            eff_v = h_ap / img_aspect
+        else:
+            eff_v = v_ap
+            eff_h = v_ap * img_aspect
+        tan_half_h = max((eff_h * 0.5 * cam_params["overscan"]) / focal, 1e-8)
+        tan_half_v = max((eff_v * 0.5 * cam_params["overscan"]) / focal, 1e-8)
+        ndc_x = ((cx / depth) - (cam_params["hOffsetMm"] / focal)) / tan_half_h
+        ndc_y = ((cy / depth) - (cam_params["vOffsetMm"] / focal)) / tan_half_v
+        px_per_world_unit = (float(width) * 0.5) / (depth * tan_half_h)
+
+    px = (ndc_x + 1.0) * 0.5 * float(width)
+    py = (1.0 - ndc_y) * 0.5 * float(height)
+    in_frustum = in_front and (-1.0 <= ndc_x <= 1.0) and (-1.0 <= ndc_y <= 1.0)
+    zone = "left" if ndc_x < -0.08 else ("right" if ndc_x > 0.08 else "center")
+    return {
+        "world": [round(v, 5) for v in world_pt],
+        "cameraSpace": [round(cx, 5), round(cy, 5), round(cz, 5)],
+        "depth": round(depth, 5),
+        "inFront": in_front,
+        "inFrustum": in_frustum,
+        "ndc": [round(ndc_x, 5), round(ndc_y, 5)],
+        "pixel": [round(px, 2), round(py, 2)],
+        "screenHorizontalZone": zone,
+        "pixelsPerLateralUnit": px_per_world_unit,
+    }
+
+
+def _read_camera_params(cam_shape):
+    """读取当前帧相机的光学属性参数。"""
+    return {
+        "isOrtho": bool(cmds.camera(cam_shape, query=True, orthographic=True)),
+        "orthoWidth": float(cmds.camera(cam_shape, query=True, orthographicWidth=True) or 30.0),
+        "focalLengthMm": float(cmds.camera(cam_shape, query=True, focalLength=True) or 35.0),
+        "hApertureMm": float(cmds.camera(cam_shape, query=True, horizontalFilmAperture=True) or 1.41732) * 25.4,
+        "vApertureMm": float(cmds.camera(cam_shape, query=True, verticalFilmAperture=True) or 0.94488) * 25.4,
+        "hOffsetMm": float(cmds.camera(cam_shape, query=True, horizontalFilmOffset=True) or 0.0) * 25.4,
+        "vOffsetMm": float(cmds.camera(cam_shape, query=True, verticalFilmOffset=True) or 0.0) * 25.4,
+        "filmFit": str(cmds.camera(cam_shape, query=True, filmFit=True) or "fill").lower(),
+        "overscan": float(cmds.camera(cam_shape, query=True, overscan=True) or 1.0),
+    }
+
+
+def _project_to_camera(payload):
+    """将关节、局部偏移点（如道具棒尖/握柄）、网格顶点或三维点投影到指定相机画面像素空间，核算画面左右、视线关系、像素位移与透视缩短比。"""
+    cam_transform, cam_shape = _resolve_camera(payload.get("camera", "persp"))
+    points_spec = payload.get("points")
+    if not isinstance(points_spec, list) or not 1 <= len(points_spec) <= 200:
+        raise BridgeError("points 必须包含 1 到 200 个追踪点定义。")
+
+    width = payload.get("width", 1920)
+    height = payload.get("height", 1080)
+    if not isinstance(width, int) or isinstance(width, bool) or not 64 <= width <= 8192:
+        raise BridgeError("width 必须是 64 到 8192 的整数。")
+    if not isinstance(height, int) or isinstance(height, bool) or not 64 <= height <= 8192:
+        raise BridgeError("height 必须是 64 到 8192 的整数。")
+
+    raw_frames = payload.get("frames")
+    if raw_frames is None:
+        frames = [float(cmds.currentTime(query=True))]
+    else:
+        if not isinstance(raw_frames, list) or not 1 <= len(raw_frames) <= 240:
+            raise BridgeError("frames 必须是包含 1 到 240 个帧号的数组。")
+        frames = [_finite_number(f, "frame") for f in raw_frames]
+
+    segments_spec = payload.get("segments") or []
+    if not isinstance(segments_spec, list):
+        raise BridgeError("segments 必须是二维标签对数组，例如 [['stick_butt', 'stick_tip']]。")
+    for idx, pair in enumerate(segments_spec):
+        if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(s, str) for s in pair):
+            raise BridgeError(f"segments[{idx}] 必须是两个点 label 组成的数组。")
+
+    frame_entries = []
+    pixel_history = {}
+    with _without_undo_and_restore_time(frames[0]):
+        for frame in frames:
+            if hasattr(cmds, "currentTime"):
+                cmds.currentTime(frame, edit=True, update=True)
+            cam_inv = _matrix_values(
+                cmds.getAttr(f"{cam_transform}.worldInverseMatrix[0]"),
+                f"{cam_transform}.worldInverseMatrix[0]",
+            )
+            cam_params = _read_camera_params(cam_shape)
+            projected_map = {}
+            for idx, spec in enumerate(points_spec):
+                label, world_pt, _wq, _lq = _evaluate_tracked_point_spec(spec, idx)
+                proj = _project_world_point(world_pt, cam_inv, cam_params, width, height)
+                projected_map[label] = proj
+                if proj["pixel"] is not None:
+                    pixel_history.setdefault(label, []).append(proj["pixel"])
+
+            segment_reports = []
+            for start_label, end_label in segments_spec:
+                if start_label not in projected_map or end_label not in projected_map:
+                    raise BridgeError(f"segments 引用了未定义的点 label：{start_label!r} -> {end_label!r}")
+                pa = projected_map[start_label]
+                pb = projected_map[end_label]
+                world_len = _dist3(pa["world"], pb["world"])
+                if pa["pixel"] is not None and pb["pixel"] is not None:
+                    dx_px = pb["pixel"][0] - pa["pixel"][0]
+                    dy_px = pb["pixel"][1] - pa["pixel"][1]
+                    px_len = math.sqrt(dx_px * dx_px + dy_px * dy_px)
+                    # 屏幕角度：0° 向画面右，+90° 向画面上，-90° 向画面下
+                    angle_deg = math.degrees(math.atan2(-dy_px, dx_px))
+                    avg_scale = 0.5 * (pa["pixelsPerLateralUnit"] + pb["pixelsPerLateralUnit"])
+                    unforeshortened_px = max(world_len * avg_scale, 1e-6)
+                    foreshortening = min(1.0, px_len / unforeshortened_px)
+                else:
+                    px_len = None
+                    angle_deg = None
+                    foreshortening = None
+                depth_delta = pb["depth"] - pa["depth"]
+                segment_reports.append({
+                    "from": start_label,
+                    "to": end_label,
+                    "worldLength": round(world_len, 5),
+                    "screenPixelLength": round(px_len, 2) if px_len is not None else None,
+                    "screenAngleDeg": round(angle_deg, 2) if angle_deg is not None else None,
+                    "depthDelta": round(depth_delta, 5),
+                    "pointsAwayFromCamera": depth_delta > 0.0,
+                    "foreshorteningRatio": round(foreshortening, 4) if foreshortening is not None else None,
+                    "severeForeshorteningWarning": bool(foreshortening is not None and foreshortening < 0.35),
+                })
+
+            # 移除内部辅助比例字段保持输出精炼
+            cleaned_points = {
+                lbl: {k: v for k, v in data.items() if k != "pixelsPerLateralUnit"}
+                for lbl, data in projected_map.items()
+            }
+            frame_entries.append({
+                "frame": frame,
+                "points": cleaned_points,
+                "segments": segment_reports,
+            })
+
+    pixel_motion_summary = {}
+    for label, pts in pixel_history.items():
+        if len(pts) >= 2:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            span_x = max(xs) - min(xs)
+            span_y = max(ys) - min(ys)
+            path_px = sum(
+                math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+                for i in range(1, len(pts))
+            )
+            pixel_motion_summary[label] = {
+                "spanPixels": [round(span_x, 2), round(span_y, 2)],
+                "diagonalSpanPixels": round(math.hypot(span_x, span_y), 2),
+                "totalPathPixels": round(path_px, 2),
+            }
+
+    return {
+        "camera": cam_transform,
+        "resolution": [width, height],
+        "frames": frame_entries,
+        "pixelMotionSummary": pixel_motion_summary,
+    }
+
+
+def _write_trajectory_svg(destination, width, height, target_reports):
+    """将多目标的二维屏幕轨迹导出为带帧号与异常高亮的 SVG 辅助诊断图。"""
+    palette = ["#ff595e", "#1982c4", "#8ac926", "#ffca3a", "#6a4c93", "#ff924c"]
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="#141820"/>',
+        '<text x="20" y="32" fill="#cdd6f4" font-family="monospace" font-size="16">Maya Codex Bridge - 屏幕空间逐帧运动轨迹诊断（仅辅助排障，不替代连续播放审片）</text>',
+    ]
+    for idx, report in enumerate(target_reports):
+        color = palette[idx % len(palette)]
+        screen_pts = [s["pixel"] for s in report.get("samples", []) if s.get("pixel") is not None]
+        if len(screen_pts) >= 2:
+            poly = " ".join(f"{p[0]:.1f},{p[1]:.1f}" for p in screen_pts)
+            lines.append(f'<polyline fill="none" stroke="{color}" stroke-width="2.2" points="{poly}"/>')
+        spike_frames = {item["frame"] for item in report.get("velocitySpikes", [])}
+        for sample in report.get("samples", []):
+            px = sample.get("pixel")
+            if px is None:
+                continue
+            radius = 5.5 if sample["frame"] in spike_frames else 2.5
+            fill = "#ff0055" if sample["frame"] in spike_frames else color
+            lines.append(f'<circle cx="{px[0]:.1f}" cy="{px[1]:.1f}" r="{radius}" fill="{fill}"/>')
+        lines.append(
+            f'<text x="20" y="{60 + idx * 22}" fill="{color}" font-family="monospace" font-size="14">● {report["label"]}</text>'
+        )
+    lines.append("</svg>\n")
+    destination.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _analyze_motion_trajectories(payload):
+    """逐帧强制刷新 DG 采样多个追踪点的空间弧线、速度尖峰、方向突变、保持段画圆、支撑脚滑移、循环连续性与四元数跨半球翻转。"""
+    targets = payload.get("targets")
+    if not isinstance(targets, list) or not 1 <= len(targets) <= 64:
+        raise BridgeError("targets 必须包含 1 到 64 个追踪目标。")
+    frame_start = _finite_number(payload.get("frame_start"), "frame_start")
+    frame_end = _finite_number(payload.get("frame_end"), "frame_end")
+    if frame_start >= frame_end:
+        raise BridgeError("frame_start 必须小于 frame_end。")
+    step = _finite_number(payload.get("step", 1.0), "step", minimum=0.1, maximum=30.0)
+    sample_count = int(math.floor((frame_end - frame_start) / step)) + 1
+    if sample_count > 600:
+        raise BridgeError(f"单次轨迹采样帧数超过安全上限 600（当前请求 {sample_count} 帧）。")
+    frames = [round(frame_start + idx * step, 5) for idx in range(sample_count)]
+    if abs(frames[-1] - frame_end) > 1e-4:
+        frames.append(frame_end)
+
+    camera_val = payload.get("camera")
+    cam_transform = cam_shape = None
+    if camera_val is not None:
+        cam_transform, cam_shape = _resolve_camera(camera_val)
+    width = payload.get("width", 1920)
+    height = payload.get("height", 1080)
+    if not isinstance(width, int) or isinstance(width, bool) or not 64 <= width <= 8192:
+        raise BridgeError("width 必须是 64 到 8192 的整数。")
+    if not isinstance(height, int) or isinstance(height, bool) or not 64 <= height <= 8192:
+        raise BridgeError("height 必须是 64 到 8192 的整数。")
+
+    check_cycle = payload.get("check_cycle", False)
+    include_samples = payload.get("include_samples", True)
+    if not isinstance(check_cycle, bool) or not isinstance(include_samples, bool):
+        raise BridgeError("check_cycle 与 include_samples 必须是布尔值。")
+
+    svg_dest = None
+    if payload.get("export_svg_filename") is not None:
+        if cam_transform is None:
+            raise BridgeError("导出屏幕轨迹 SVG (export_svg_filename) 时必须指定 camera。")
+        svg_dest = _safe_subdir_destination("previews", payload["export_svg_filename"], ".svg")
+        if svg_dest.exists():
+            raise BridgeError(f"轨迹 SVG 已存在，Bridge 不会覆盖：{svg_dest}")
+
+    raw_tracks = {idx: [] for idx in range(len(targets))}
+    with _without_undo_and_restore_time(frames[0]):
+        for frame in frames:
+            if hasattr(cmds, "currentTime"):
+                cmds.currentTime(frame, edit=True, update=True)
+            cam_inv = None
+            cam_params = None
+            if cam_transform is not None:
+                cam_inv = _matrix_values(
+                    cmds.getAttr(f"{cam_transform}.worldInverseMatrix[0]"),
+                    f"{cam_transform}.worldInverseMatrix[0]",
+                )
+                cam_params = _read_camera_params(cam_shape)
+            for idx, spec in enumerate(targets):
+                label, world_pt, world_quat, local_quat = _evaluate_tracked_point_spec(spec, idx)
+                px = None
+                if cam_inv is not None:
+                    proj = _project_world_point(world_pt, cam_inv, cam_params, width, height)
+                    px = proj["pixel"]
+                raw_tracks[idx].append({
+                    "frame": frame,
+                    "label": label,
+                    "world": world_pt,
+                    "pixel": px,
+                    "worldQuat": world_quat,
+                    "localQuat": local_quat,
+                })
+
+    reports = []
+    for idx, spec in enumerate(targets):
+        samples = raw_tracks[idx]
+        label = samples[0]["label"]
+        speeds = []
+        displacements = []
+        for s_i in range(1, len(samples)):
+            p0 = samples[s_i - 1]["world"]
+            p1 = samples[s_i]["world"]
+            vec = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+            dist = math.sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2])
+            speeds.append(dist)
+            displacements.append(vec)
+
+        moving_speeds = [sp for sp in speeds if sp > 1e-4]
+        median_speed = statistics.median(moving_speeds) if moving_speeds else 0.0
+        spike_threshold = max(median_speed * 2.5, 1e-3) if median_speed > 0.0 else float("inf")
+
+        velocity_spikes = []
+        direction_reversals = []
+        for s_i, sp in enumerate(speeds):
+            if sp > spike_threshold and len(moving_speeds) >= 3:
+                velocity_spikes.append({
+                    "frame": samples[s_i + 1]["frame"],
+                    "stepDistance": round(sp, 5),
+                    "ratioToMedian": round(sp / max(median_speed, 1e-8), 2),
+                })
+            if s_i >= 1 and speeds[s_i - 1] > 1e-4 and sp > 1e-4:
+                v_prev = displacements[s_i - 1]
+                v_curr = displacements[s_i]
+                cos_val = (v_prev[0] * v_curr[0] + v_prev[1] * v_curr[1] + v_prev[2] * v_curr[2]) / (speeds[s_i - 1] * sp)
+                cos_val = min(1.0, max(-1.0, cos_val))
+                turn_deg = math.degrees(math.acos(cos_val))
+                if turn_deg >= 120.0:
+                    direction_reversals.append({
+                        "frame": samples[s_i]["frame"],
+                        "turnAngleDeg": round(turn_deg, 2),
+                    })
+
+        # 检测保持段过冲“画小圆”：6 帧滑窗内首尾净位移极小，但内部累计路径长度 > 3.2 倍净位移且存在可感知晃动
+        hold_micro_circles = []
+        win = 6
+        if len(samples) > win:
+            for start_i in range(0, len(samples) - win):
+                sub = samples[start_i:start_i + win + 1]
+                net_disp = _dist3(sub[0]["world"], sub[-1]["world"])
+                sub_path = sum(_dist3(sub[k - 1]["world"], sub[k]["world"]) for k in range(1, len(sub)))
+                if sub_path > 0.02 and sub_path > max(net_disp * 3.2, net_disp + 0.015):
+                    center = [
+                        sum(item["world"][axis] for item in sub) / len(sub)
+                        for axis in range(3)
+                    ]
+                    radius = max(_dist3(item["world"], center) for item in sub)
+                    hold_micro_circles.append({
+                        "frameRange": [sub[0]["frame"], sub[-1]["frame"]],
+                        "pathLength": round(sub_path, 5),
+                        "netDisplacement": round(net_disp, 5),
+                        "wobbleRadius": round(radius, 5),
+                    })
+
+        # 支撑期接触点滑移检查（如支撑脚掌接触区间）
+        contact_reports = []
+        for c_range in spec.get("contact_ranges") or []:
+            if not isinstance(c_range, list) or len(c_range) != 2:
+                raise BridgeError(f"{label} 的 contact_ranges 项必须是 [start, end] 数组。")
+            c_start = _finite_number(c_range[0], "contact_start")
+            c_end = _finite_number(c_range[1], "contact_end")
+            c_samples = [s for s in samples if c_start - 1e-5 <= s["frame"] <= c_end + 1e-5]
+            if c_samples:
+                anchor = c_samples[0]["world"]
+                max_drift = max(_dist3(s["world"], anchor) for s in c_samples)
+                max_vertical_delta = max(abs(s["world"][1] - anchor[1]) for s in c_samples)
+                worst_frame = max(c_samples, key=lambda s: _dist3(s["world"], anchor))["frame"]
+                contact_reports.append({
+                    "frameRange": [c_start, c_end],
+                    "anchorWorld": [round(v, 5) for v in anchor],
+                    "maxDriftDistance": round(max_drift, 5),
+                    "maxVerticalDelta": round(max_vertical_delta, 5),
+                    "worstFrame": worst_frame,
+                })
+
+        # 四元数半球翻转（dot < 0）与单帧大角度翻转检查
+        quat_flips = []
+        if samples[0]["localQuat"] is not None:
+            for s_i in range(1, len(samples)):
+                q_prev = samples[s_i - 1]["localQuat"]
+                q_curr = samples[s_i]["localQuat"]
+                dot_val = _quat_dot(q_prev, q_curr)
+                ang_deg = _quat_angle_deg(q_prev, q_curr)
+                if dot_val < -1e-4 or ang_deg > 90.0:
+                    quat_flips.append({
+                        "frame": samples[s_i]["frame"],
+                        "quaternionDot": round(dot_val, 5),
+                        "hemisphereFlip": dot_val < -1e-4,
+                        "angularStepDeg": round(ang_deg, 2),
+                    })
+
+        cycle_report = None
+        if check_cycle and len(samples) >= 3:
+            pos_delta = _dist3(samples[0]["world"], samples[-1]["world"])
+            v_start = displacements[0]
+            v_end = displacements[-1]
+            vel_delta = _dist3(v_start, v_end)
+            rot_delta_deg = (
+                _quat_angle_deg(samples[0]["localQuat"], samples[-1]["localQuat"])
+                if samples[0]["localQuat"] is not None
+                else 0.0
+            )
+            duplicate_stall = (pos_delta < 1e-4 and rot_delta_deg < 0.05 and (speeds[0] > 1e-3 or speeds[-1] > 1e-3))
+            cycle_report = {
+                "positionDelta": round(pos_delta, 5),
+                "velocityVectorDelta": round(vel_delta, 5),
+                "rotationDeltaDeg": round(rot_delta_deg, 3),
+                "duplicateBoundaryFrameWarning": duplicate_stall,
+                "note": "若引擎按首尾闭环循环播放且首尾帧完全相同，循环交界处会多停一拍；请按目标引擎切片规范确认是否裁掉尾重复帧。" if duplicate_stall else "首尾无静态重复帧或整体处于静止保持。",
+            }
+
+        entry_report = {
+            "label": label,
+            "sampleCount": len(samples),
+            "totalPathLength": round(sum(speeds), 5),
+            "medianStepSpeed": round(median_speed, 5),
+            "velocitySpikes": velocity_spikes,
+            "directionReversals": direction_reversals,
+            "holdMicroCircles": hold_micro_circles[:12],
+            "contactDrift": contact_reports,
+            "quaternionContinuityIssues": quat_flips,
+            "cycleReport": cycle_report,
+        }
+        if include_samples:
+            entry_report["samples"] = [
+                {
+                    "frame": s["frame"],
+                    "world": [round(v, 5) for v in s["world"]],
+                    "pixel": s["pixel"],
+                }
+                for s in samples
+            ]
+        else:
+            entry_report["_internal_samples"] = samples
+        reports.append(entry_report)
+
+    if svg_dest is not None:
+        svg_input = [
+            {"label": r["label"], "samples": r.get("samples") or r.get("_internal_samples", []), "velocitySpikes": r["velocitySpikes"]}
+            for r in reports
+        ]
+        _write_trajectory_svg(svg_dest, width, height, svg_input)
+
+    for r in reports:
+        r.pop("_internal_samples", None)
+
+    result = {
+        "frameRange": [frame_start, frame_end],
+        "step": step,
+        "targets": reports,
+    }
+    if svg_dest is not None:
+        result["exportedTrajectorySvg"] = str(svg_dest)
+    return result
+
+
+def _closest_point_on_triangle(p, a, b, c):
+    """纯 Python 精确计算三维点 p 到三角形 (a, b, c) 的最近点与外法线，作为离线测试与小网格兜底加速。"""
+    ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    normal = [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ]
+    n_len = math.sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+    unit_n = [normal[0] / n_len, normal[1] / n_len, normal[2] / n_len] if n_len > 1e-12 else [0.0, 1.0, 0.0]
+
+    ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]]
+    d1 = ab[0] * ap[0] + ab[1] * ap[1] + ab[2] * ap[2]
+    d2 = ac[0] * ap[0] + ac[1] * ap[1] + ac[2] * ap[2]
+    if d1 <= 0.0 and d2 <= 0.0:
+        return a, unit_n
+
+    bp = [p[0] - b[0], p[1] - b[1], p[2] - b[2]]
+    d3 = ab[0] * bp[0] + ab[1] * bp[1] + ab[2] * bp[2]
+    d4 = ac[0] * bp[0] + ac[1] * bp[1] + ac[2] * bp[2]
+    if d3 >= 0.0 and d4 <= d3:
+        return b, unit_n
+
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        v = d1 / max(d1 - d3, 1e-12)
+        return [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]], unit_n
+
+    cp = [p[0] - c[0], p[1] - c[1], p[2] - c[2]]
+    d5 = ab[0] * cp[0] + ab[1] * cp[1] + ab[2] * cp[2]
+    d6 = ac[0] * cp[0] + ac[1] * cp[1] + ac[2] * cp[2]
+    if d6 >= 0.0 and d5 <= d6:
+        return c, unit_n
+
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        w = d2 / max(d2 - d6, 1e-12)
+        return [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]], unit_n
+
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        w = (d4 - d3) / max((d4 - d3) + (d5 - d6), 1e-12)
+        return [b[0] + w * (c[0] - b[0]), b[1] + w * (c[1] - b[1]), b[2] + w * (c[2] - b[2])], unit_n
+
+    denom = 1.0 / max(va + vb + vc, 1e-12)
+    v = vb * denom
+    w = vc * denom
+    return [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w], unit_n
+
+
+def _evaluate_mesh_clearance_single_frame(mesh_a, mesh_b, vertex_indices_a, region_bounds):
+    """在当前已刷新帧下计算变形网格 mesh_a 顶点到 mesh_b 表面的最小间隙与穿模深度。"""
+    fn_a = _mesh_function(mesh_a)
+    fn_b = _mesh_function(mesh_b)
+    pts_a = fn_a.getPoints(om2.MSpace.kWorld)
+    if vertex_indices_a is not None:
+        selected_indices = vertex_indices_a
+    else:
+        selected_indices = list(range(len(pts_a)))
+    if len(selected_indices) > 25000:
+        raise BridgeError(f"单帧留缝检查顶点数超过安全上限 25000（当前 {len(selected_indices)}），请提供 vertex_indices_a 或 region_bounds 聚焦握持/接触区域。")
+
+    use_intersector = hasattr(om2, "MMeshIntersector") and hasattr(om2, "MSelectionList")
+    intersector = None
+    b_world_mat = None
+    b_world_inv = None
+    triangles_b = None
+
+    if use_intersector:
+        try:
+            sel = om2.MSelectionList()
+            sel.add(mesh_b)
+            dag_b = sel.getDagPath(0)
+            if dag_b.node().hasFn(om2.MFn.kTransform):
+                dag_b.extendToShape()
+            b_world_mat = dag_b.inclusiveMatrix()
+            b_world_inv = dag_b.inclusiveMatrixInverse()
+            intersector = om2.MMeshIntersector()
+            intersector.create(dag_b.node(), b_world_mat)
+        except Exception:
+            intersector = None
+
+    if intersector is None:
+        pts_b = [[float(p.x), float(p.y), float(p.z)] for p in fn_b.getPoints(om2.MSpace.kWorld)]
+        counts_b, connects_b = fn_b.getVertices()
+        triangles_b = []
+        cursor = 0
+        for count in counts_b:
+            cnt = int(count)
+            face_ids = [int(connects_b[cursor + k]) for k in range(cnt)]
+            cursor += cnt
+            for k in range(1, cnt - 1):
+                triangles_b.append((pts_b[face_ids[0]], pts_b[face_ids[k]], pts_b[face_ids[k + 1]]))
+
+    min_signed_distance = float("inf")
+    min_unsigned_distance = float("inf")
+    penetration_count = 0
+    max_penetration_depth = 0.0
+    closest_pair = None
+    tested_count = 0
+
+    for v_idx in selected_indices:
+        if v_idx < 0 or v_idx >= len(pts_a):
+            raise BridgeError(f"vertex_indices_a 包含越界顶点索引：{v_idx}")
+        pa_raw = pts_a[v_idx]
+        pa = [float(pa_raw.x), float(pa_raw.y), float(pa_raw.z)]
+        if region_bounds is not None:
+            b_min, b_max = region_bounds
+            if not (b_min[0] <= pa[0] <= b_max[0] and b_min[1] <= pa[1] <= b_max[1] and b_min[2] <= pa[2] <= b_max[2]):
+                continue
+        tested_count += 1
+
+        if intersector is not None:
+            local_pt = om2.MPoint(pa[0], pa[1], pa[2]) * b_world_inv
+            on_mesh = intersector.getClosestPoint(local_pt)
+            cp_world = om2.MPoint(on_mesh.point) * b_world_mat
+            n_world = (om2.MVector(on_mesh.normal) * b_world_mat).normal()
+            cp = [float(cp_world.x), float(cp_world.y), float(cp_world.z)]
+            normal = [float(n_world.x), float(n_world.y), float(n_world.z)]
+        else:
+            best_dist = float("inf")
+            cp = pa
+            normal = [0.0, 1.0, 0.0]
+            for tri_a, tri_b, tri_c in triangles_b:
+                cand_cp, cand_n = _closest_point_on_triangle(pa, tri_a, tri_b, tri_c)
+                d = _dist3(pa, cand_cp)
+                if d < best_dist:
+                    best_dist = d
+                    cp = cand_cp
+                    normal = cand_n
+
+        diff = [pa[0] - cp[0], pa[1] - cp[1], pa[2] - cp[2]]
+        unsigned_d = math.sqrt(diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
+        dot_n = diff[0] * normal[0] + diff[1] * normal[1] + diff[2] * normal[2]
+        signed_d = unsigned_d if dot_n >= 0.0 else -unsigned_d
+
+        if signed_d < -1e-4:
+            penetration_count += 1
+            max_penetration_depth = max(max_penetration_depth, -signed_d)
+        if signed_d < min_signed_distance:
+            min_signed_distance = signed_d
+            closest_pair = {
+                "vertexIndexA": v_idx,
+                "pointOnA": [round(v, 5) for v in pa],
+                "closestPointOnB": [round(v, 5) for v in cp],
+                "signedDistance": round(signed_d, 5),
+            }
+        min_unsigned_distance = min(min_unsigned_distance, unsigned_d)
+
+    return {
+        "testedVertices": tested_count,
+        "minSignedClearance": round(min_signed_distance, 5) if tested_count else None,
+        "minSurfaceDistance": round(min_unsigned_distance, 5) if tested_count else None,
+        "penetrationVertexCount": penetration_count,
+        "maxPenetrationDepth": round(max_penetration_depth, 5),
+        "closestPair": closest_pair,
+    }
+
+
+def _check_mesh_clearance(payload):
+    """跨帧刷新 DG 检测两个变形蒙皮/道具网格（例如教学棒与手指/手掌/头肩）之间的最小表面留缝与穿插深度。"""
+    mesh_a = _mesh_transform(payload.get("mesh_a"), "mesh_a")
+    mesh_b = _mesh_transform(payload.get("mesh_b"), "mesh_b")
+    if mesh_a == mesh_b:
+        raise BridgeError("mesh_a 与 mesh_b 不能是同一个网格。")
+    raw_frames = payload.get("frames")
+    if raw_frames is None:
+        frames = [float(cmds.currentTime(query=True))]
+    else:
+        if not isinstance(raw_frames, list) or not 1 <= len(raw_frames) <= 120:
+            raise BridgeError("frames 必须是包含 1 到 120 个帧号的数组。")
+        frames = [_finite_number(f, "frame") for f in raw_frames]
+
+    v_indices = payload.get("vertex_indices_a")
+    if v_indices is not None:
+        if not isinstance(v_indices, list) or not v_indices or any(not isinstance(i, int) or isinstance(i, bool) or i < 0 for i in v_indices):
+            raise BridgeError("vertex_indices_a 必须是非负整数数组。")
+
+    region_bounds = None
+    if payload.get("region_min") is not None or payload.get("region_max") is not None:
+        r_min = _number_vector(payload.get("region_min"), "region_min")
+        r_max = _number_vector(payload.get("region_max"), "region_max")
+        if any(r_min[i] > r_max[i] for i in range(3)):
+            raise BridgeError("region_min 每一轴都不能大于 region_max。")
+        region_bounds = (r_min, r_max)
+
+    frame_reports = []
+    with _without_undo_and_restore_time(frames[0]):
+        for frame in frames:
+            if hasattr(cmds, "currentTime"):
+                cmds.currentTime(frame, edit=True, update=True)
+            rep = _evaluate_mesh_clearance_single_frame(mesh_a, mesh_b, v_indices, region_bounds)
+            rep["frame"] = frame
+            frame_reports.append(rep)
+
+    any_penetration = any(r["penetrationVertexCount"] > 0 for r in frame_reports)
+    return {
+        "meshA": mesh_a,
+        "meshB": mesh_b,
+        "hasPenetration": any_penetration,
+        "frames": frame_reports,
+    }
+
+
+def _snapshot_animation(payload):
+    """将指定控制器/骨骼的全部可动画通道值与完整动画曲线无损备份到 export_root/snapshots/（不覆盖已有快照），用于副本安全迭代。"""
+    destination = _safe_subdir_destination("snapshots", payload.get("filename"), ".anim.json")
+    if destination.exists():
+        raise BridgeError(f"动画快照已存在，Bridge 不会覆盖：{destination}")
+    if payload.get("objects") is not None:
+        objects = _resolve_target_objects(payload, allow_selection=False)
+    elif payload.get("root") is not None:
+        listed = _list_rig_controls({"root": payload["root"], "limit": 1000})
+        objects = [item["node"] for item in listed["controls"]]
+        if not objects:
+            raise BridgeError("指定 root 下未找到任何控制器或骨骼。")
+    else:
+        objects = _resolve_target_objects(payload, allow_selection=True)
+
+    snapshot_objects = {}
+    total_curves = 0
+    total_keys = 0
+    for obj in objects:
+        keyable = cmds.listAttr(obj, keyable=True) or []
+        attr_records = {}
+        for attr in keyable:
+            plug = f"{obj}.{attr}"
+            if not cmds.objExists(plug):
+                continue
+            try:
+                static_val = cmds.getAttr(plug)
+            except Exception:
+                continue
+            if isinstance(static_val, list):
+                continue
+            curves = _connected_anim_curves(obj, attr)
+            curve_data = None
+            if len(curves) == 1:
+                curve_data = _read_single_anim_curve(curves[0])
+                total_curves += 1
+                total_keys += curve_data["keyCount"]
+            attr_records[attr] = {
+                "staticValue": static_val,
+                "curve": curve_data,
+            }
+        snapshot_objects[obj] = attr_records
+
+    time_meta = _get_time_info({})
+    bundle = {
+        "schemaVersion": "maya-codex-bridge-anim-snapshot/1.0",
+        "bridgeVersion": PLUGIN_VERSION,
+        "timeInfo": time_meta,
+        "objects": snapshot_objects,
+    }
+    destination.write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {
+        "snapshot": str(destination),
+        "objectCount": len(snapshot_objects),
+        "curveCount": total_curves,
+        "keyframeCount": total_keys,
+    }
+
+
+def _diff_or_restore_animation(payload):
+    """对比当前动画与历史快照（验证未授权修改的已通过片段零污染），或一键无损恢复快照数据。"""
+    mode = payload.get("mode", "diff")
+    if mode not in ("diff", "restore"):
+        raise BridgeError("mode 只能是 'diff' 或 'restore'。")
+    snapshot_path = _safe_subdir_destination("snapshots", payload.get("filename"), ".anim.json")
+    if not snapshot_path.is_file():
+        raise BridgeError(f"找不到指定的动画快照文件：{snapshot_path}")
+    bundle = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    if bundle.get("schemaVersion") != "maya-codex-bridge-anim-snapshot/1.0":
+        raise BridgeError("动画快照版本不受支持。")
+    saved_objects = bundle.get("objects") or {}
+
+    filter_objects = None
+    if payload.get("objects") is not None:
+        filter_objects = set(_resolve_target_objects(payload, allow_selection=False))
+
+    tolerance = _finite_number(payload.get("tolerance", 1e-4), "tolerance", minimum=1e-8, maximum=1.0)
+    protected_ranges = payload.get("protected_frame_ranges") or []
+    if not isinstance(protected_ranges, list):
+        raise BridgeError("protected_frame_ranges 必须是 [[start, end], ...] 数组。")
+    parsed_ranges = []
+    for item in protected_ranges:
+        if not isinstance(item, list) or len(item) != 2:
+            raise BridgeError("protected_frame_ranges 中每一项都必须是 [start, end]。")
+        r0 = _finite_number(item[0], "range_start")
+        r1 = _finite_number(item[1], "range_end")
+        if r0 > r1:
+            raise BridgeError("protected_frame_ranges 要求 start <= end。")
+        parsed_ranges.append((r0, r1))
+
+    if mode == "diff":
+        differences = []
+        protected_violations = []
+        for obj, attrs in saved_objects.items():
+            if filter_objects is not None and obj not in filter_objects:
+                continue
+            if not cmds.objExists(obj):
+                differences.append({"object": obj, "issue": "对象在当前场景中已不存在"})
+                continue
+            for attr, record in attrs.items():
+                plug = f"{obj}.{attr}"
+                if not cmds.objExists(plug):
+                    continue
+                saved_curve = record.get("curve")
+                curr_curves = _connected_anim_curves(obj, attr)
+                curr_curve = _read_single_anim_curve(curr_curves[0]) if len(curr_curves) == 1 else None
+                if saved_curve is None and curr_curve is None:
+                    curr_val = cmds.getAttr(plug)
+                    if isinstance(curr_val, (int, float)) and isinstance(record["staticValue"], (int, float)):
+                        if abs(float(curr_val) - float(record["staticValue"])) > tolerance:
+                            diff_entry = {"plug": plug, "kind": "staticValueChanged", "saved": record["staticValue"], "current": curr_val}
+                            differences.append(diff_entry)
+                            if parsed_ranges:
+                                protected_violations.append(diff_entry)
+                    continue
+                saved_keys = {round(k["time"], 4): k for k in (saved_curve["keys"] if saved_curve else [])}
+                curr_keys = {round(k["time"], 4): k for k in (curr_curve["keys"] if curr_curve else [])}
+                all_times = sorted(set(saved_keys) | set(curr_keys))
+                changed_times = []
+                for t_key in all_times:
+                    sk = saved_keys.get(t_key)
+                    ck = curr_keys.get(t_key)
+                    is_changed = (
+                        sk is None
+                        or ck is None
+                        or abs(float(sk["value"]) - float(ck["value"])) > tolerance
+                        or sk.get("inTangentType") != ck.get("inTangentType")
+                        or sk.get("outTangentType") != ck.get("outTangentType")
+                    )
+                    if is_changed:
+                        changed_times.append(t_key)
+                        if any(r0 - 1e-5 <= t_key <= r1 + 1e-5 for r0, r1 in parsed_ranges):
+                            protected_violations.append({
+                                "plug": plug,
+                                "frame": t_key,
+                                "savedKey": sk,
+                                "currentKey": ck,
+                            })
+                if changed_times:
+                    differences.append({"plug": plug, "kind": "keyframesChanged", "changedFrames": changed_times})
+        return {
+            "mode": "diff",
+            "snapshot": str(snapshot_path),
+            "differenceCount": len(differences),
+            "differences": differences,
+            "protectedRangesClean": len(protected_violations) == 0,
+            "protectedViolations": protected_violations,
+        }
+
+    # mode == "restore"：在单个原子 Undo Chunk 中按快照无损还原曲线与静态通道值
+    restored_plugs = []
+    with _atomic_undo_chunk("MayaCodexBridgeRestoreAnimation") as state:
+        state["mutated"] = True
+        for obj, attrs in saved_objects.items():
+            if filter_objects is not None and obj not in filter_objects:
+                continue
+            if not cmds.objExists(obj):
+                continue
+            for attr, record in attrs.items():
+                try:
+                    plug = _validate_writable_plug(obj, attr)
+                except BridgeError:
+                    continue
+                saved_curve = record.get("curve")
+                if parsed_ranges:
+                    # 仅恢复指定保护帧区间内的关键帧
+                    for r0, r1 in parsed_ranges:
+                        cmds.cutKey(plug, time=(r0, r1), clear=True)
+                        if saved_curve:
+                            for key in saved_curve["keys"]:
+                                if r0 - 1e-5 <= key["time"] <= r1 + 1e-5:
+                                    cmds.setKeyframe(obj, attribute=attr, time=(key["time"], key["time"]), value=key["value"])
+                                    cmds.keyTangent(
+                                        plug,
+                                        edit=True,
+                                        time=(key["time"], key["time"]),
+                                        inTangentType=key["inTangentType"] or "auto",
+                                        outTangentType=key["outTangentType"] or "auto",
+                                    )
+                else:
+                    cmds.cutKey(plug, clear=True)
+                    if saved_curve and saved_curve["keys"]:
+                        for key in saved_curve["keys"]:
+                            cmds.setKeyframe(obj, attribute=attr, time=(key["time"], key["time"]), value=key["value"])
+                        curves = _connected_anim_curves(obj, attr)
+                        if curves:
+                            cnode = curves[0]
+                            cmds.keyTangent(cnode, edit=True, weightedTangents=bool(saved_curve.get("weightedTangents")))
+                            for key in saved_curve["keys"]:
+                                t_pair = (key["time"], key["time"])
+                                cmds.keyTangent(cnode, edit=True, time=t_pair, lock=False)
+                                kt_args = {"edit": True, "time": t_pair}
+                                if key.get("inTangentType"):
+                                    kt_args["inTangentType"] = key["inTangentType"]
+                                if key.get("outTangentType"):
+                                    kt_args["outTangentType"] = key["outTangentType"]
+                                cmds.keyTangent(cnode, **kt_args)
+                                if key.get("inTangentType") == "fixed" or key.get("outTangentType") == "fixed":
+                                    cmds.keyTangent(
+                                        cnode,
+                                        edit=True,
+                                        time=t_pair,
+                                        inAngle=key.get("inAngle", 0.0),
+                                        outAngle=key.get("outAngle", 0.0),
+                                        inWeight=key.get("inWeight", 1.0),
+                                        outWeight=key.get("outWeight", 1.0),
+                                    )
+                                cmds.keyTangent(cnode, edit=True, time=t_pair, lock=bool(key.get("lock", True)))
+                            if saved_curve.get("preInfinity") in VALID_INFINITY_TYPES:
+                                cmds.setInfinity(cnode, preInfinite=saved_curve["preInfinity"])
+                            if saved_curve.get("postInfinity") in VALID_INFINITY_TYPES:
+                                cmds.setInfinity(cnode, postInfinite=saved_curve["postInfinity"])
+                    else:
+                        cmds.setAttr(plug, record["staticValue"])
+                restored_plugs.append(plug)
+        if hasattr(cmds, "currentTime"):
+            cmds.currentTime(float(cmds.currentTime(query=True)), edit=True, update=True)
+    return {
+        "mode": "restore",
+        "snapshot": str(snapshot_path),
+        "restoredPlugCount": len(restored_plugs),
+    }
+
+
+REVIEW_VIEW_ANGLES = {
+    "front": (0.0, 4.0),
+    "right_side": (90.0, 4.0),
+    "side": (90.0, 4.0),
+    "left_side": (-90.0, 4.0),
+    "back": (180.0, 4.0),
+    "three_quarter": (36.0, 14.0),
+    "oblique_side": (66.0, 10.0),
+}
+
+
+def _compute_focus_bounds(focus_objects):
+    """计算一组目标对象（或场景全部可见网格）的联合世界包围盒，用于自动构建临时审片机位。"""
+    targets = []
+    if focus_objects:
+        targets = [_existing_transform(item, "focus_objects") for item in focus_objects]
+    else:
+        selected = cmds.ls(selection=True, long=True) or []
+        if selected:
+            targets = selected
+        else:
+            for shape in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
+                parents = cmds.listRelatives(shape, parent=True, fullPath=True) or []
+                if parents:
+                    targets.append(parents[0])
+    if not targets:
+        return [0.0, 90.0, 0.0], 120.0
+    raw = cmds.exactWorldBoundingBox(*targets)
+    center = [(raw[0] + raw[3]) * 0.5, (raw[1] + raw[4]) * 0.5, (raw[2] + raw[5]) * 0.5]
+    radius = max(math.hypot(raw[3] - raw[0], math.hypot(raw[4] - raw[1], raw[5] - raw[2])) * 0.5, 5.0)
+    return center, radius
+
+
+@contextmanager
+def _temporary_viewport_camera_context(camera_name, review_view, focus_objects, show_nurbs_curves, show_joints, show_wireframe):
+    """在视口面板临时切换至目标相机或自动生成的非破坏性侧视/斜侧视审查机位，拍屏完成后无痕还原并销毁临时相机。"""
+    temp_cam_transform = None
+    active_panel = None
+    prev_cam = None
+    prev_editor_flags = {}
+
+    if review_view is not None:
+        if review_view not in REVIEW_VIEW_ANGLES:
+            raise BridgeError(f"review_view 必须是 {sorted(REVIEW_VIEW_ANGLES)} 之一。")
+        azim_deg, elev_deg = REVIEW_VIEW_ANGLES[review_view]
+        center, radius = _compute_focus_bounds(focus_objects)
+        created = cmds.camera(name="__maya_bridge_review_cam__", focalLength=50.0)
+        temp_cam_transform = _long_node_name(created[0])
+        fov_rad = math.radians(26.0)
+        dist = (radius / math.sin(fov_rad * 0.5)) * 1.18
+        azim = math.radians(azim_deg)
+        elev = math.radians(elev_deg)
+        cam_pos = [
+            center[0] + dist * math.cos(elev) * math.sin(azim),
+            center[1] + dist * math.sin(elev),
+            center[2] + dist * math.cos(elev) * math.cos(azim),
+        ]
+        cmds.setAttr(f"{temp_cam_transform}.translate", *cam_pos, type="double3")
+        cmds.setAttr(f"{temp_cam_transform}.rotate", -elev_deg, azim_deg, 0.0, type="double3")
+        target_cam = temp_cam_transform
+    else:
+        target_cam, _cam_shape = _resolve_camera(camera_name or "persp")
+
+    # 查找可用 modelPanel 以绑定拍屏机位与显示过滤开关
+    if hasattr(cmds, "getPanel"):
+        vis_panels = cmds.getPanel(visiblePanels=True) or []
+        model_panels = set(cmds.getPanel(type="modelPanel") or [])
+        for panel in vis_panels:
+            if panel in model_panels:
+                active_panel = panel
+                break
+        if active_panel is None and model_panels:
+            active_panel = sorted(model_panels)[0]
+
+    try:
+        if active_panel and hasattr(cmds, "modelPanel") and hasattr(cmds, "modelEditor"):
+            try:
+                prev_cam = cmds.modelPanel(active_panel, query=True, camera=True)
+                for flag in ("nurbsCurves", "joints", "wireframeOnShaded", "cameras", "locators"):
+                    prev_editor_flags[flag] = cmds.modelEditor(active_panel, query=True, **{flag: True})
+                if hasattr(cmds, "lookThru"):
+                    cmds.lookThru(active_panel, target_cam)
+                else:
+                    cmds.modelPanel(active_panel, edit=True, camera=target_cam)
+                cmds.modelEditor(
+                    active_panel,
+                    edit=True,
+                    displayAppearance="smoothShaded",
+                    displayTextures=True,
+                    nurbsCurves=show_nurbs_curves,
+                    joints=show_joints,
+                    wireframeOnShaded=show_wireframe,
+                    cameras=False,
+                    locators=False,
+                )
+            except Exception:
+                pass
+        yield target_cam
+    finally:
+        if active_panel and prev_cam and hasattr(cmds, "modelEditor"):
+            try:
+                if hasattr(cmds, "lookThru"):
+                    cmds.lookThru(active_panel, prev_cam)
+                else:
+                    cmds.modelPanel(active_panel, edit=True, camera=prev_cam)
+                if prev_editor_flags:
+                    cmds.modelEditor(active_panel, edit=True, **prev_editor_flags)
+            except Exception:
+                pass
+        if temp_cam_transform and cmds.objExists(temp_cam_transform):
+            try:
+                cmds.delete(temp_cam_transform)
+            except Exception:
+                pass
+
+
+def _capture_viewport(payload):
+    """截取单帧视口 PNG 到 export_root/previews/（支持主镜头或自动构图的正/侧/斜侧视非破坏审片机位）。"""
+    destination = _safe_subdir_destination("previews", payload.get("filename"), ".png")
+    if destination.exists():
+        raise BridgeError(f"视口截图已存在，Bridge 不会覆盖：{destination}")
+    width = payload.get("width", 1280)
+    height = payload.get("height", 720)
+    if not isinstance(width, int) or isinstance(width, bool) or not 128 <= width <= 4096:
+        raise BridgeError("width 必须是 128 到 4096 的整数。")
+    if not isinstance(height, int) or isinstance(height, bool) or not 128 <= height <= 4096:
+        raise BridgeError("height 必须是 128 到 4096 的整数。")
+
+    frame = payload.get("frame")
+    if frame is not None:
+        frame = _finite_number(frame, "frame")
+    review_view = payload.get("review_view")
+    focus_objects = payload.get("focus_objects")
+    if focus_objects is not None and (not isinstance(focus_objects, list) or any(not isinstance(s, str) for s in focus_objects)):
+        raise BridgeError("focus_objects 必须是对象名称数组。")
+
+    show_nurbs = bool(payload.get("show_nurbs_curves", False))
+    show_joints = bool(payload.get("show_joints", False))
+    show_wire = bool(payload.get("show_wireframe", False))
+    show_ornaments = bool(payload.get("show_ornaments", False))
+
+    with _without_undo_and_restore_time(frame):
+        capture_frame = float(cmds.currentTime(query=True))
+        with _temporary_viewport_camera_context(
+            payload.get("camera"),
+            review_view,
+            focus_objects,
+            show_nurbs,
+            show_joints,
+            show_wire,
+        ) as used_cam:
+            cmds.playblast(
+                frame=[capture_frame],
+                format="image",
+                compression="png",
+                completeFilename=str(destination),
+                widthHeight=[width, height],
+                percent=100,
+                quality=100,
+                viewer=False,
+                showOrnaments=show_ornaments,
+                offScreen=True,
+                forceOverwrite=False,
+            )
+    if not destination.is_file():
+        raise BridgeError("Maya playblast 未生成预期的视口截图文件。")
+    return {
+        "exported": str(destination),
+        "camera": review_view or payload.get("camera", "persp"),
+        "resolvedCamera": used_cam,
+        "frame": capture_frame,
+        "width": width,
+        "height": height,
+    }
+
+
+def _find_ffmpeg_binary():
+    """查找本机可用的 ffmpeg 可执行文件。"""
+    env_bin = os.environ.get("FFMPEG_BINARY")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", shutil.which("ffmpeg")):
+        if candidate and Path(candidate).is_file():
+            return str(candidate)
+    return None
+
+
+def _playblast_capture_frames_main_thread(payload):
+    """在 Maya 主线程按源帧率逐帧（step=1，零丢帧、零插帧）拍出原始 PNG 序列供编码连续播放视频。"""
+    prefix = payload.get("filename_prefix")
+    if not isinstance(prefix, str) or not SAFE_NAME.fullmatch(prefix):
+        raise BridgeError("filename_prefix 只能使用字母、数字和下划线，且以字母或下划线开头。")
+
+    speeds = payload.get("speeds", [1.0, 0.5])
+    if not isinstance(speeds, list) or not 1 <= len(speeds) <= 4:
+        raise BridgeError("speeds 必须是包含 1 到 4 个播放倍速（如 [1.0, 0.5]）的数组。")
+    parsed_speeds = [_finite_number(s, "speed", minimum=0.1, maximum=4.0) for s in speeds]
+
+    width = payload.get("width", 1280)
+    height = payload.get("height", 720)
+    if not isinstance(width, int) or isinstance(width, bool) or not 128 <= width <= 4096:
+        raise BridgeError("width 必须是 128 到 4096 的整数。")
+    if not isinstance(height, int) or isinstance(height, bool) or not 128 <= height <= 4096:
+        raise BridgeError("height 必须是 128 到 4096 的整数。")
+
+    time_info = _get_time_info({})
+    native_fps = time_info["fps"]
+    f_start = int(round(_finite_number(payload.get("frame_start", time_info["playbackMin"]), "frame_start")))
+    f_end = int(round(_finite_number(payload.get("frame_end", time_info["playbackMax"]), "frame_end")))
+    if f_start >= f_end:
+        raise BridgeError("frame_start 必须小于 frame_end。")
+    if (f_end - f_start + 1) > 1800:
+        raise BridgeError("单次 Playblast 帧数上限为 1800 帧。")
+
+    keep_frames = payload.get("keep_frames", False)
+    if not isinstance(keep_frames, bool):
+        raise BridgeError("keep_frames 必须是布尔值。")
+
+    ffmpeg_bin = _find_ffmpeg_binary()
+    if ffmpeg_bin is None:
+        raise BridgeError("未找到本机 ffmpeg，无法封装无插帧源帧率/半速 MP4 审片视频。请确认已安装 /opt/homebrew/bin/ffmpeg。")
+
+    video_targets = []
+    for spd in parsed_speeds:
+        spd_tag = f"{spd:g}".replace(".", "p") + "x"
+        out_mp4 = _safe_subdir_destination("previews", f"{prefix}_{spd_tag}.mp4", ".mp4")
+        if out_mp4.exists():
+            raise BridgeError(f"Playblast 视频文件已存在，Bridge 不会覆盖：{out_mp4}")
+        video_targets.append((spd, out_mp4))
+
+    previews_dir = video_targets[0][1].parent
+    frames_dir = Path(tempfile.mkdtemp(prefix=f".pb_{prefix}_", dir=str(previews_dir)))
+    base_pattern = frames_dir / "frame"
+
+    review_view = payload.get("review_view")
+    focus_objects = payload.get("focus_objects")
+    show_nurbs = bool(payload.get("show_nurbs_curves", False))
+    show_joints = bool(payload.get("show_joints", False))
+    show_wire = bool(payload.get("show_wireframe", False))
+    show_ornaments = bool(payload.get("show_ornaments", False))
+
+    try:
+        with _without_undo_and_restore_time(f_start):
+            with _temporary_viewport_camera_context(
+                payload.get("camera"),
+                review_view,
+                focus_objects,
+                show_nurbs,
+                show_joints,
+                show_wire,
+            ):
+                cmds.playblast(
+                    startTime=f_start,
+                    endTime=f_end,
+                    format="image",
+                    compression="png",
+                    filename=str(base_pattern),
+                    framePadding=4,
+                    widthHeight=[width, height],
+                    percent=100,
+                    quality=100,
+                    viewer=False,
+                    showOrnaments=show_ornaments,
+                    offScreen=True,
+                    clearCache=True,
+                )
+    except Exception:
+        shutil.rmtree(frames_dir, ignore_errors=True)
+        raise
+
+    captured_pngs = sorted(frames_dir.glob("frame.*.png"))
+    if not captured_pngs:
+        shutil.rmtree(frames_dir, ignore_errors=True)
+        raise BridgeError("Maya playblast 未生成序列帧图片。")
+
+    return {
+        "ffmpegBin": ffmpeg_bin,
+        "framesDir": frames_dir,
+        "capturedPngs": captured_pngs,
+        "videoTargets": video_targets,
+        "nativeFps": native_fps,
+        "frameRange": [f_start, f_end],
+        "resolution": [width, height],
+        "keepFrames": keep_frames,
+        "cameraLabel": review_view or payload.get("camera", "persp"),
+    }
+
+
+def _playblast_encode_videos_worker(capture_ctx):
+    """在后台线程把原始逐帧 PNG 序列按实速（1.0x）与半速（0.5x）无重复插帧封装为 H.264 MP4，不阻塞 Maya 主界面。"""
+    frames_dir = capture_ctx["framesDir"]
+    captured_pngs = capture_ctx["capturedPngs"]
+    ffmpeg_bin = capture_ctx["ffmpegBin"]
+    native_fps = capture_ctx["nativeFps"]
+    keep_frames = capture_ctx["keepFrames"]
+
+    # 将可能含负数或非零起点的帧序列建立连续软链 seq_%05d.png，确保 ffmpeg 严格 1:1 顺序编码每一帧
+    seq_dir = frames_dir / "seq"
+    seq_dir.mkdir(exist_ok=True)
+    for idx, src_png in enumerate(captured_pngs):
+        os.symlink(src_png.name if src_png.parent == seq_dir else str(src_png), seq_dir / f"seq_{idx:05d}.png")
+
+    exported_videos = []
+    try:
+        for spd, out_mp4 in capture_ctx["videoTargets"]:
+            effective_fps = max(1.0, native_fps * spd)
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-framerate",
+                f"{effective_fps:.6f}",
+                "-i",
+                str(seq_dir / "seq_%05d.png"),
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                "18",
+                "-movflags",
+                "+faststart",
+                str(out_mp4),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+            if proc.returncode != 0 or not out_mp4.is_file():
+                raise BridgeError(f"ffmpeg 封装 {spd}x 审片视频失败：{proc.stderr[-500:]}")
+            exported_videos.append({
+                "speed": spd,
+                "fps": round(effective_fps, 4),
+                "path": str(out_mp4),
+            })
+    finally:
+        if not keep_frames:
+            shutil.rmtree(frames_dir, ignore_errors=True)
+        else:
+            shutil.rmtree(seq_dir, ignore_errors=True)
+
+    result = {
+        "camera": capture_ctx["cameraLabel"],
+        "nativeFps": native_fps,
+        "frameRange": capture_ctx["frameRange"],
+        "frameCount": len(captured_pngs),
+        "interpolatedFrames": False,
+        "resolution": capture_ctx["resolution"],
+        "videos": exported_videos,
+    }
+    if keep_frames:
+        result["rawFramesDirectory"] = str(frames_dir)
+    return result
+
+
+def _playblast(payload):
+    """直接调用入口（用于离线测试或单线程模式）。"""
+    capture_ctx = _playblast_capture_frames_main_thread(payload)
+    return _playblast_encode_videos_worker(capture_ctx)
+
+
+MAYAPY_VERIFY_SCRIPT = r'''
+import json, math, sys
+import maya.standalone
+maya.standalone.initialize(name="python")
+import maya.cmds as cmds
+
+def mat_to_pos_quat(mat16):
+    pos = [float(mat16[12]), float(mat16[13]), float(mat16[14])]
+    r0 = [float(mat16[0]), float(mat16[1]), float(mat16[2])]
+    r1 = [float(mat16[4]), float(mat16[5]), float(mat16[6])]
+    r2 = [float(mat16[8]), float(mat16[9]), float(mat16[10])]
+    s0 = math.sqrt(sum(v*v for v in r0))
+    s1 = math.sqrt(sum(v*v for v in r1))
+    s2 = math.sqrt(sum(v*v for v in r2))
+    scale = [s0, s1, s2]
+    if min(scale) < 1e-10:
+        return pos, [0.0, 0.0, 0.0, 1.0], scale
+    x = [v/s0 for v in r0]; y = [v/s1 for v in r1]; z = [v/s2 for v in r2]
+    det = x[0]*(y[1]*z[2]-y[2]*z[1]) - x[1]*(y[0]*z[2]-y[2]*z[0]) + x[2]*(y[0]*z[1]-y[1]*z[0])
+    if det < 0.0:
+        z = [-v for v in z]
+    m00,m01,m02 = x[0],y[0],z[0]; m10,m11,m12 = x[1],y[1],z[1]; m20,m21,m22 = x[2],y[2],z[2]
+    tr = m00 + m11 + m22
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        qw, qx, qy, qz = 0.25*s, (m21-m12)/s, (m02-m20)/s, (m10-m01)/s
+    elif m00 > m11 and m00 > m22:
+        s = math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        qw, qx, qy, qz = (m21-m12)/s, 0.25*s, (m01+m10)/s, (m02+m20)/s
+    elif m11 > m22:
+        s = math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        qw, qx, qy, qz = (m02-m20)/s, (m01+m10)/s, 0.25*s, (m12+m21)/s
+    else:
+        s = math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        qw, qx, qy, qz = (m10-m01)/s, (m02+m20)/s, (m12+m21)/s, 0.25*s
+    ql = math.sqrt(qx*qx + qy*qy + qz*qz + qw*qw) or 1.0
+    return pos, [qx/ql, qy/ql, qz/ql, qw/ql], scale
+
+spec = json.loads(sys.stdin.read())
+cmds.file(new=True, force=True)
+cmds.loadPlugin("fbxmaya", quiet=True)
+import maya.mel as mel
+default_cams = set(cmds.ls(type="camera", long=True) or [])
+default_lights = set(cmds.ls(lights=True, long=True) or [])
+try:
+    mel.eval("FBXImportSetMayaFrameRate -v true;")
+    escaped_fbx = spec["fbxPath"].replace("\\", "\\\\").replace('"', '\\"')
+    mel.eval(f'FBXImport -f "{escaped_fbx}";')
+except Exception:
+    cmds.file(spec["fbxPath"], open=True, type="FBX", ignoreVersion=True, force=True)
+
+all_cams = set(cmds.ls(type="camera", long=True) or []) - default_cams
+leaked_lights = sorted((set(cmds.ls(lights=True, long=True) or []) - default_lights))
+joints = cmds.ls(type="joint", long=True) or []
+meshes = [cmds.listRelatives(s, parent=True, fullPath=True)[0] for s in (cmds.ls(type="mesh", long=True, noIntermediate=True) or [])]
+
+def strip_ns(long_name):
+    short = long_name.rsplit("|", 1)[-1]
+    return short.split(":")[-1]
+
+joint_short_map = {strip_ns(j): j for j in joints}
+mesh_short_map = {strip_ns(m): m for m in meshes}
+all_short_map = dict(mesh_short_map)
+all_short_map.update(joint_short_map)
+
+anim_curves = cmds.ls(type="animCurve") or []
+all_key_times = []
+for c in anim_curves:
+    ts = cmds.keyframe(c, query=True, timeChange=True) or []
+    all_key_times.extend(ts)
+
+key_span = [min(all_key_times), max(all_key_times)] if all_key_times else None
+time_unit = cmds.currentUnit(query=True, time=True)
+
+# 检查根骨骼比例是否为 1:1:1
+root_joints = [j for j in joints if not (cmds.listRelatives(j, parent=True, type="joint") or [])]
+non_unit_root_scales = []
+for rj in root_joints:
+    sc = cmds.getAttr(rj + ".scale")[0]
+    if max(abs(sc[0]-1.0), abs(sc[1]-1.0), abs(sc[2]-1.0)) > 1e-3:
+        non_unit_root_scales.append({"joint": strip_ns(rj), "scale": list(sc)})
+
+# 逐帧检查重导入后关键骨骼四元数翻转（捕获烘焙引起的手腕/手指翻转）
+quat_flip_issues = []
+if key_span is not None:
+    f0 = int(round(key_span[0]))
+    f1 = int(round(key_span[1]))
+    if f1 > f0 and (f1 - f0) <= 600:
+        prev_quats = {}
+        for f in range(f0, f1 + 1):
+            cmds.currentTime(f, edit=True, update=True)
+            for j_short, j_long in joint_short_map.items():
+                lmat = cmds.getAttr(j_long + ".matrix")
+                if isinstance(lmat[0], (list, tuple)):
+                    lmat = lmat[0]
+                _p, q, _s = mat_to_pos_quat(lmat)
+                if j_short in prev_quats:
+                    pq = prev_quats[j_short]
+                    dot = sum(a*b for a, b in zip(pq, q))
+                    ang = math.degrees(2.0 * math.acos(min(1.0, max(0.0, abs(dot)))))
+                    if dot < -1e-4 or ang > 95.0:
+                        quat_flip_issues.append({"joint": j_short, "frame": f, "dot": round(dot, 5), "stepAngleDeg": round(ang, 2)})
+                prev_quats[j_short] = q
+
+# 与源场景抽样参考变换比对
+comparison_mismatches = []
+for sample in spec.get("referenceSamples") or []:
+    cmds.currentTime(float(sample["frame"]), edit=True, update=True)
+    for node_short, ref in sample["nodes"].items():
+        target = all_short_map.get(node_short)
+        if not target:
+            comparison_mismatches.append({"frame": sample["frame"], "node": node_short, "issue": "FBX 中未找到同名节点"})
+            continue
+        wmat = cmds.getAttr(target + ".worldMatrix[0]")
+        if isinstance(wmat[0], (list, tuple)):
+            wmat = wmat[0]
+        pos, quat, _sc = mat_to_pos_quat(wmat)
+        p_err = math.sqrt(sum((pos[i] - ref["worldPos"][i])**2 for i in range(3)))
+        dot = min(1.0, max(0.0, abs(sum(quat[i] * ref["worldQuat"][i] for i in range(4)))))
+        r_err = math.degrees(2.0 * math.acos(dot))
+        if p_err > 0.05 or r_err > 1.0:
+            comparison_mismatches.append({
+                "frame": sample["frame"],
+                "node": node_short,
+                "positionError": round(p_err, 5),
+                "rotationErrorDeg": round(r_err, 3),
+            })
+
+out = {
+    "importedJointCount": len(joints),
+    "importedJointNames": sorted(joint_short_map.keys()),
+    "importedMeshNames": sorted(mesh_short_map.keys()),
+    "leakedCameras": sorted(all_cams),
+    "leakedLights": sorted(leaked_lights),
+    "nonUnitRootScales": non_unit_root_scales,
+    "timeUnit": time_unit,
+    "animCurveCount": len(anim_curves),
+    "keyframeSpan": key_span,
+    "postImportQuaternionIssues": quat_flip_issues[:30],
+    "referenceComparisonMismatches": comparison_mismatches[:30],
+}
+sys.stdout.write("MAYAPY_VERIFY_JSON:" + json.dumps(out, ensure_ascii=False) + "\n")
+sys.stdout.flush()
+maya.standalone.uninitialize()
+'''
+
+
+def _find_mayapy_binary():
+    """查找本机 Maya 2027 的 mayapy 无头解释器路径。"""
+    env_bin = os.environ.get("MAYAPY_BINARY")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    default_mac = Path("/Applications/Autodesk/maya2027/Maya.app/Contents/bin/mayapy")
+    if default_mac.is_file():
+        return str(default_mac)
+    found = shutil.which("mayapy")
+    return str(found) if found else None
+
+
+def _verify_fbx_prepare_main_thread(payload):
+    """在主线程解析待核验 FBX 文件路径，并按需采样源场景关键骨骼的世界变换基准数据。"""
+    fbx_path = _safe_export_destination(payload.get("filename"), ".fbx")
+    if not fbx_path.is_file():
+        raise BridgeError(f"待复导验证的 FBX 文件不存在：{fbx_path}")
+
+    expected_joints = payload.get("expected_joints") or []
+    if not isinstance(expected_joints, list) or any(not isinstance(s, str) for s in expected_joints):
+        raise BridgeError("expected_joints 必须是骨骼短名称字符串数组。")
+
+    compare_nodes = payload.get("compare_with_live_nodes") or []
+    if not isinstance(compare_nodes, list) or any(not isinstance(s, str) for s in compare_nodes):
+        raise BridgeError("compare_with_live_nodes 必须是节点名称数组。")
+
+    sample_frames = payload.get("sample_frames") or []
+    if not isinstance(sample_frames, list) or len(sample_frames) > 60:
+        raise BridgeError("sample_frames 最多包含 60 个抽样帧号。")
+    parsed_frames = [_finite_number(f, "sample_frame") for f in sample_frames]
+
+    reference_samples = []
+    if compare_nodes:
+        resolved = [_existing_transform(n, "比对节点") for n in compare_nodes]
+        if not parsed_frames:
+            parsed_frames = [float(cmds.currentTime(query=True))]
+        with _without_undo_and_restore_time(parsed_frames[0]):
+            for frame in parsed_frames:
+                if hasattr(cmds, "currentTime"):
+                    cmds.currentTime(frame, edit=True, update=True)
+                node_map = {}
+                for obj in resolved:
+                    short = obj.rsplit("|", 1)[-1].split(":")[-1]
+                    wmat = _matrix_values(cmds.getAttr(f"{obj}.worldMatrix[0]"), f"{obj}.worldMatrix[0]")
+                    wpos, wquat = _matrix_to_translation_and_quaternion(wmat)
+                    node_map[short] = {"worldPos": wpos, "worldQuat": wquat}
+                reference_samples.append({"frame": frame, "nodes": node_map})
+
+    return {
+        "fbxPath": str(fbx_path),
+        "expectedJoints": [j.split("|")[-1].split(":")[-1] for j in expected_joints],
+        "referenceSamples": reference_samples,
+    }
+
+
+def _verify_fbx_run_worker(prep_ctx):
+    """在独立 mayapy 无头子进程中真实重导入 FBX，绝不污染当前打开的 Maya 工作场景。"""
+    mayapy_bin = _find_mayapy_binary()
+    if mayapy_bin is None:
+        raise BridgeError("未找到本机 mayapy，无法执行独立无头 FBX 复导验证。")
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("PYTHONHOME", "PYTHONPATH", "QT_"))
+    }
+    proc = subprocess.run(
+        [mayapy_bin, "-c", MAYAPY_VERIFY_SCRIPT],
+        input=json.dumps({"fbxPath": prep_ctx["fbxPath"], "referenceSamples": prep_ctx["referenceSamples"]}, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        timeout=90,
+        check=False,
+    )
+    marker = "MAYAPY_VERIFY_JSON:"
+    json_line = None
+    for line in (proc.stdout or "").splitlines():
+        if marker in line:
+            json_line = line.split(marker, 1)[1].strip()
+            break
+    if not json_line:
+        raise BridgeError(f"mayapy 复导验证子进程执行失败 (exit={proc.returncode})：{(proc.stderr or proc.stdout)[-600:]}")
+
+    report = json.loads(json_line)
+    imported_set = set(report.get("importedJointNames") or [])
+    missing_expected = [j for j in prep_ctx["expectedJoints"] if j not in imported_set]
+    report["fbxPath"] = prep_ctx["fbxPath"]
+    report["missingExpectedJoints"] = missing_expected
+    report["passed"] = (
+        not report["leakedCameras"]
+        and not report["leakedLights"]
+        and not report["nonUnitRootScales"]
+        and not missing_expected
+        and not report["postImportQuaternionIssues"]
+        and not report["referenceComparisonMismatches"]
+    )
+    return report
+
+
+def _verify_exported_fbx(payload):
+    """直接调用入口（用于离线测试或单线程模式）。"""
+    prep_ctx = _verify_fbx_prepare_main_thread(payload)
+    return _verify_fbx_run_worker(prep_ctx)
+
+
+def _undo_last_action(_payload):
+    """安全触发一次 Maya Undo 回退上一步写入 Chunk。"""
+    if bool(cmds.undoInfo(query=True, undoQueueEmpty=True)):
+        raise BridgeError("当前 Maya Undo 队列为空，没有可撤销的操作。")
+    undo_name = str(cmds.undoInfo(query=True, undoName=True) or "")
+    cmds.undo()
+    current = float(cmds.currentTime(query=True)) if hasattr(cmds, "currentTime") else 0.0
+    return {"undone": undo_name, "currentTime": current}
 
 
 ACTION_HANDLERS = {
@@ -1502,6 +4241,28 @@ ACTION_HANDLERS = {
     "maya_bind_skin": _bind_skin,
     "maya_copy_skin_weights": _copy_skin_weights,
     "maya_export_fbx": _export_fbx,
+    # v0.3.0 新增角色动画、空间审片、双速 Playblast 与独立复导验证工具集
+    "maya_get_time_info": _get_time_info,
+    "maya_set_time_info": _set_time_info,
+    "maya_list_rig_controls": _list_rig_controls,
+    "maya_get_channel_attributes": _get_channel_attributes,
+    "maya_set_attributes": _set_attributes,
+    "maya_get_keyframes": _get_keyframes,
+    "maya_set_keyframes": _set_keyframes,
+    "maya_delete_keyframes": _delete_keyframes,
+    "maya_get_anim_curves": _get_anim_curves,
+    "maya_set_anim_curve_tangents": _set_anim_curve_tangents,
+    "maya_euler_filter": _euler_filter,
+    "maya_bake_animation": _bake_animation,
+    "maya_project_to_camera": _project_to_camera,
+    "maya_analyze_motion_trajectories": _analyze_motion_trajectories,
+    "maya_check_mesh_clearance": _check_mesh_clearance,
+    "maya_snapshot_animation": _snapshot_animation,
+    "maya_diff_or_restore_animation": _diff_or_restore_animation,
+    "maya_capture_viewport": _capture_viewport,
+    "maya_playblast": _playblast,
+    "maya_verify_exported_fbx": _verify_exported_fbx,
+    "maya_undo": _undo_last_action,
 }
 
 
@@ -1511,6 +4272,21 @@ def _execute_action(action, payload):
     if not isinstance(payload, dict):
         raise BridgeError("payload 必须是对象。")
     return ACTION_HANDLERS[action](payload)
+
+
+def _dispatch_socket_action(action, payload):
+    """在 Socket 后台线程中拆分主线程 Maya API 调用与外部重型子进程（ffmpeg / mayapy），防止阻塞 Maya UI。"""
+    if action not in ACTION_HANDLERS:
+        raise BridgeError(f"不允许的 Bridge 操作：{action}")
+    if not isinstance(payload, dict):
+        raise BridgeError("payload 必须是对象。")
+    if action == "maya_playblast":
+        capture_ctx = maya_utils.executeInMainThreadWithResult(lambda: _playblast_capture_frames_main_thread(payload))
+        return _playblast_encode_videos_worker(capture_ctx)
+    if action == "maya_verify_exported_fbx":
+        prep_ctx = maya_utils.executeInMainThreadWithResult(lambda: _verify_fbx_prepare_main_thread(payload))
+        return _verify_fbx_run_worker(prep_ctx)
+    return maya_utils.executeInMainThreadWithResult(lambda: _execute_action(action, payload))
 
 
 class _BridgeRequestHandler(socketserver.StreamRequestHandler):
@@ -1528,7 +4304,7 @@ class _BridgeRequestHandler(socketserver.StreamRequestHandler):
                 raise BridgeError("Bridge 鉴权失败。")
             action = request.get("action")
             payload = request.get("payload", {})
-            result = maya_utils.executeInMainThreadWithResult(lambda: _execute_action(action, payload))
+            result = _dispatch_socket_action(action, payload)
             self._respond(True, result=result)
         except (BridgeError, ValueError, TypeError, json.JSONDecodeError, RuntimeError) as error:
             self._respond(False, error=str(error))
