@@ -673,6 +673,18 @@ TOOLS = [
         },
     },
     {
+        "name": "maya_save_scene_as",
+        "description": "Save the current Maya scene as a brand-new .mb or .ma copy inside the current scene's folder (current_scene_dir) or export_root. Strictly refuses to overwrite any existing file or the original scene.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["filename"],
+            "properties": {
+                "filename": {"type": "string", "description": "New scene filename only (e.g. mokey_conduct_wave_idle.mb); .mb is appended if omitted."},
+                "location": {"type": "string", "enum": ["current_scene_dir", "export_root"], "description": "Defaults to current_scene_dir when the open scene has a disk directory, otherwise export_root."}
+            },
+        },
+    },
+    {
         "name": "maya_undo",
         "description": "Trigger one Maya Undo step to roll back the most recent write Undo Chunk.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -801,7 +813,7 @@ def _handle(message):
     if method == "initialize":
         requested_version = params.get("protocolVersion")
         protocol_version = requested_version if isinstance(requested_version, str) and requested_version else DEFAULT_PROTOCOL_VERSION
-        return {"protocolVersion": protocol_version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "maya-codex-bridge", "version": "0.3.0"}}
+        return {"protocolVersion": protocol_version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "maya-codex-bridge", "version": "0.3.1"}}
     if method in ("notifications/initialized", "notifications/cancelled"):
         return {}
     if method == "tools/list":

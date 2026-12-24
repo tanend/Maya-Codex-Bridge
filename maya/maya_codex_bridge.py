@@ -18,8 +18,10 @@ import shutil
 import socketserver
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
+import zlib
 from pathlib import Path
 
 import maya.api.OpenMaya as om2
@@ -30,7 +32,7 @@ import maya.OpenMaya as om1
 import maya.OpenMayaMPx as ompx
 
 
-PLUGIN_VERSION = "0.3.0"
+PLUGIN_VERSION = "0.3.1"
 DEFAULT_CONFIG_PATH = Path.home() / ".maya_codex_bridge" / "config.json"
 MAX_REQUEST_BYTES = 12_000_000
 MAX_VERTICES = 200_000
@@ -3675,7 +3677,7 @@ def _temporary_viewport_camera_context(camera_name, review_view, focus_objects, 
         if active_panel and hasattr(cmds, "modelPanel") and hasattr(cmds, "modelEditor"):
             try:
                 prev_cam = cmds.modelPanel(active_panel, query=True, camera=True)
-                for flag in ("nurbsCurves", "joints", "wireframeOnShaded", "cameras", "locators"):
+                for flag in ("nurbsCurves", "joints", "wireframeOnShaded", "cameras", "locators", "displayLights"):
                     prev_editor_flags[flag] = cmds.modelEditor(active_panel, query=True, **{flag: True})
                 if hasattr(cmds, "lookThru"):
                     cmds.lookThru(active_panel, target_cam)
@@ -3686,15 +3688,18 @@ def _temporary_viewport_camera_context(camera_name, review_view, focus_objects, 
                     edit=True,
                     displayAppearance="smoothShaded",
                     displayTextures=True,
+                    displayLights="default",
                     nurbsCurves=show_nurbs_curves,
                     joints=show_joints,
                     wireframeOnShaded=show_wireframe,
                     cameras=False,
                     locators=False,
                 )
+                if hasattr(cmds, "refresh"):
+                    cmds.refresh(currentView=True, force=True)
             except Exception:
                 pass
-        yield target_cam
+        yield target_cam, active_panel
     finally:
         if active_panel and prev_cam and hasattr(cmds, "modelEditor"):
             try:
@@ -3713,8 +3718,55 @@ def _temporary_viewport_camera_context(camera_name, review_view, focus_objects, 
                 pass
 
 
+def _png_is_all_black(png_path):
+    """使用标准库快速检测 PNG 的 IDAT 解压扫描线是否全为纯黑像素（用于捕获 macOS Metal 后台离屏 FBO 黑屏问题）。"""
+    try:
+        raw = Path(png_path).read_bytes()
+        if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return False
+        pos = 8
+        idat_chunks = []
+        while pos + 8 <= len(raw):
+            length = int.from_bytes(raw[pos:pos + 4], "big")
+            tag = raw[pos + 4:pos + 8]
+            chunk_data = raw[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if tag == b"IDAT":
+                idat_chunks.append(chunk_data)
+            elif tag == b"IEND":
+                break
+        if not idat_chunks:
+            return False
+        decompressed = zlib.decompress(b"".join(idat_chunks))
+        return not any(b != 0 for b in decompressed)
+    except Exception:
+        return False
+
+
+def _ogs_render_fallback(camera_name, frame_num, width, height, destination):
+    """当 macOS Metal 后台 playblast 产出全黑帧时，自动回退使用 Maya Viewport 2.0 硬件渲染器 ogsRender 输出真实画面。"""
+    if not hasattr(cmds, "ogsRender"):
+        return False
+    try:
+        rendered = cmds.ogsRender(camera=camera_name, frame=float(frame_num), width=int(width), height=int(height))
+        if rendered and Path(rendered).is_file():
+            src_img = Path(rendered)
+            if src_img.suffix.lower() == ".png":
+                shutil.copy2(src_img, destination)
+            else:
+                subprocess.run(["/usr/bin/sips", "-s", "format", "png", str(src_img), "--out", str(destination)], check=True, capture_output=True, timeout=15)
+            try:
+                src_img.unlink()
+            except OSError:
+                pass
+            return destination.is_file()
+    except Exception:
+        return False
+    return False
+
+
 def _capture_viewport(payload):
-    """截取单帧视口 PNG 到 export_root/previews/（支持主镜头或自动构图的正/侧/斜侧视非破坏审片机位）。"""
+    """截取单帧视口 PNG 到 export_root/previews/（支持主镜头或自动构图的正/侧/斜侧视非破坏审片机位，含 macOS Metal 黑屏自动修复）。"""
     destination = _safe_subdir_destination("previews", payload.get("filename"), ".png")
     if destination.exists():
         raise BridgeError(f"视口截图已存在，Bridge 不会覆盖：{destination}")
@@ -3737,6 +3789,8 @@ def _capture_viewport(payload):
     show_joints = bool(payload.get("show_joints", False))
     show_wire = bool(payload.get("show_wireframe", False))
     show_ornaments = bool(payload.get("show_ornaments", False))
+    use_offscreen = bool(payload.get("off_screen", sys.platform != "darwin"))
+    used_fallback = False
 
     with _without_undo_and_restore_time(frame):
         capture_frame = float(cmds.currentTime(query=True))
@@ -3747,20 +3801,25 @@ def _capture_viewport(payload):
             show_nurbs,
             show_joints,
             show_wire,
-        ) as used_cam:
-            cmds.playblast(
-                frame=[capture_frame],
-                format="image",
-                compression="png",
-                completeFilename=str(destination),
-                widthHeight=[width, height],
-                percent=100,
-                quality=100,
-                viewer=False,
-                showOrnaments=show_ornaments,
-                offScreen=True,
-                forceOverwrite=False,
-            )
+        ) as (used_cam, active_panel):
+            pb_kwargs = {
+                "frame": [capture_frame],
+                "format": "image",
+                "compression": "png",
+                "completeFilename": str(destination),
+                "widthHeight": [width, height],
+                "percent": 100,
+                "quality": 100,
+                "viewer": False,
+                "showOrnaments": show_ornaments,
+                "offScreen": use_offscreen,
+                "forceOverwrite": False,
+            }
+            if active_panel:
+                pb_kwargs["editorPanelName"] = active_panel
+            cmds.playblast(**pb_kwargs)
+            if destination.is_file() and _png_is_all_black(destination):
+                used_fallback = _ogs_render_fallback(used_cam, capture_frame, width, height, destination)
     if not destination.is_file():
         raise BridgeError("Maya playblast 未生成预期的视口截图文件。")
     return {
@@ -3770,6 +3829,7 @@ def _capture_viewport(payload):
         "frame": capture_frame,
         "width": width,
         "height": height,
+        "ogsHardwareFallback": used_fallback,
     }
 
 
@@ -3847,22 +3907,30 @@ def _playblast_capture_frames_main_thread(payload):
                 show_nurbs,
                 show_joints,
                 show_wire,
-            ):
-                cmds.playblast(
-                    startTime=f_start,
-                    endTime=f_end,
-                    format="image",
-                    compression="png",
-                    filename=str(base_pattern),
-                    framePadding=4,
-                    widthHeight=[width, height],
-                    percent=100,
-                    quality=100,
-                    viewer=False,
-                    showOrnaments=show_ornaments,
-                    offScreen=True,
-                    clearCache=True,
-                )
+            ) as (used_cam, active_panel):
+                pb_kwargs = {
+                    "startTime": f_start,
+                    "endTime": f_end,
+                    "format": "image",
+                    "compression": "png",
+                    "filename": str(base_pattern),
+                    "framePadding": 4,
+                    "widthHeight": [width, height],
+                    "percent": 100,
+                    "quality": 100,
+                    "viewer": False,
+                    "showOrnaments": show_ornaments,
+                    "offScreen": bool(payload.get("off_screen", sys.platform != "darwin")),
+                    "clearCache": True,
+                }
+                if active_panel:
+                    pb_kwargs["editorPanelName"] = active_panel
+                cmds.playblast(**pb_kwargs)
+                probe_pngs = sorted(frames_dir.glob("frame.*.png"))
+                if probe_pngs and _png_is_all_black(probe_pngs[0]) and hasattr(cmds, "ogsRender"):
+                    for idx, fn in enumerate(range(f_start, f_end + 1)):
+                        target_png = probe_pngs[idx] if idx < len(probe_pngs) else (frames_dir / f"frame.{fn:04d}.png")
+                        _ogs_render_fallback(used_cam, fn, width, height, target_png)
     except Exception:
         shutil.rmtree(frames_dir, ignore_errors=True)
         raise
@@ -4209,6 +4277,50 @@ def _verify_exported_fbx(payload):
     return _verify_fbx_run_worker(prep_ctx)
 
 
+def _save_scene_as(payload):
+    """将当前场景另存为全新的 .mb 或 .ma 副本文件（严格拒绝覆盖任何已存在文件或当前打开的原场景文件）。"""
+    raw_name = payload.get("filename")
+    if not isinstance(raw_name, str) or not raw_name or Path(raw_name).name != raw_name:
+        raise BridgeError("filename 只能是简单文件名（如 mokey_conduct_wave_idle.mb），不能包含路径分隔符。")
+    lowered = raw_name.lower()
+    if lowered.endswith(".mb"):
+        file_type = "mayaBinary"
+    elif lowered.endswith(".ma"):
+        file_type = "mayaAscii"
+    else:
+        file_type = "mayaBinary"
+        raw_name = f"{raw_name}.mb"
+
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.(?:mb|ma)", raw_name, flags=re.IGNORECASE):
+        raise BridgeError("filename 只能包含字母、数字、下划线、连字符和点，并以 .mb 或 .ma 结尾。")
+
+    location = payload.get("location", "current_scene_dir")
+    if location not in ("current_scene_dir", "export_root"):
+        raise BridgeError("location 只能是 'current_scene_dir' 或 'export_root'。")
+
+    current_scene = cmds.file(query=True, sceneName=True) or ""
+    if location == "current_scene_dir" and current_scene and Path(current_scene).parent.is_dir():
+        base_dir = Path(current_scene).parent.resolve()
+    else:
+        base_dir = Path(_load_config()["export_root"]).resolve()
+
+    destination = (base_dir / raw_name).resolve()
+    if os.path.commonpath([str(base_dir), str(destination)]) != str(base_dir):
+        raise BridgeError("目标保存路径越出了允许的目录。")
+    if destination.exists():
+        raise BridgeError(f"目标场景文件已存在，Bridge 严禁覆盖已有场景：{destination}")
+    if current_scene and Path(current_scene).resolve() == destination:
+        raise BridgeError("目标文件与当前原场景路径相同，拒绝覆盖原文件。")
+
+    cmds.file(rename=str(destination))
+    saved = cmds.file(save=True, type=file_type)
+    return {
+        "savedScene": str(saved or destination),
+        "previousScene": current_scene or "未保存场景",
+        "fileType": file_type,
+    }
+
+
 def _undo_last_action(_payload):
     """安全触发一次 Maya Undo 回退上一步写入 Chunk。"""
     if bool(cmds.undoInfo(query=True, undoQueueEmpty=True)):
@@ -4262,6 +4374,7 @@ ACTION_HANDLERS = {
     "maya_capture_viewport": _capture_viewport,
     "maya_playblast": _playblast,
     "maya_verify_exported_fbx": _verify_exported_fbx,
+    "maya_save_scene_as": _save_scene_as,
     "maya_undo": _undo_last_action,
 }
 

@@ -87,10 +87,11 @@ def main():
             "maya_capture_viewport",
             "maya_playblast",
             "maya_verify_exported_fbx",
+            "maya_save_scene_as",
             "maya_undo",
         }
         assert required.issubset(names), names
-        assert len(names) == 42, f"Expected 42 tools, got {len(names)}"
+        assert len(names) == 43, f"Expected 43 tools, got {len(names)}"
         schemas = {tool["name"]: tool["inputSchema"] for tool in tools["result"]["tools"]}
         assert schemas["maya_set_uvs"]["required"] == ["mesh", "uvs", "face_uvs"]
         assert schemas["maya_export_uv_snapshot"]["properties"]["width"]["maximum"] == 8192
