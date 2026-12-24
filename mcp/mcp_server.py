@@ -615,14 +615,14 @@ TOOLS = [
     },
     {
         "name": "maya_capture_viewport",
-        "description": "Capture a single-frame PNG screenshot to export_root/previews/ (never overwriting) from an explicit camera or a temporary non-destructive review_view (front/side/left_side/right_side/back/three_quarter/oblique_side).",
+        "description": "Capture a single-frame PNG screenshot to export_root/previews/ (never overwriting) from an explicit camera or a temporary non-destructive review_view (front/side/left_side/right_side/back/top/three_quarter/oblique_side).",
         "inputSchema": {
             "type": "object",
             "required": ["filename"],
             "properties": {
                 "filename": {"type": "string"},
                 "camera": {"type": "string", "description": "Explicit camera transform or shape; defaults to persp when review_view is omitted."},
-                "review_view": {"type": "string", "enum": ["front", "side", "right_side", "left_side", "back", "three_quarter", "oblique_side"]},
+                "review_view": {"type": "string", "enum": ["front", "side", "right_side", "left_side", "back", "top", "three_quarter", "oblique_side"]},
                 "focus_objects": {"type": "array", "items": {"type": "string"}, "description": "Objects to auto-frame when using review_view."},
                 "frame": {"type": "number"},
                 "width": {"type": "integer", "minimum": 128, "maximum": 4096, "description": "Defaults to 1280; values 128..4096 accepted."},
@@ -645,7 +645,7 @@ TOOLS = [
                 "frame_start": {"type": "number"},
                 "frame_end": {"type": "number"},
                 "camera": {"type": "string"},
-                "review_view": {"type": "string", "enum": ["front", "side", "right_side", "left_side", "back", "three_quarter", "oblique_side"]},
+                "review_view": {"type": "string", "enum": ["front", "side", "right_side", "left_side", "back", "top", "three_quarter", "oblique_side"]},
                 "focus_objects": {"type": "array", "items": {"type": "string"}},
                 "speeds": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "number", "minimum": 0.1, "maximum": 4.0}, "description": "Playback speed multipliers; defaults to [1.0, 0.5]."},
                 "width": {"type": "integer", "minimum": 128, "maximum": 4096},
@@ -688,6 +688,104 @@ TOOLS = [
         "name": "maya_undo",
         "description": "Trigger one Maya Undo step to roll back the most recent write Undo Chunk.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "maya_set_display_layers",
+        "description": "Inspect all Maya displayLayers (visibility, hideOnPlayback / P column, displayType, memberCount) and Evaluation Manager GPU Override state; optionally enable playback visibility across all layers, update explicit layers, disable macOS Metal deformer GPU override, or flush Cached Playback inside an atomic Undo Chunk.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "enable_all_playback": {"type": "boolean", "description": "Set hideOnPlayback=false (Playback P=on) on all custom display layers; defaults to false."},
+                "disable_gpu_override": {"type": "boolean", "description": "Disable deformer GPU override when meshes vanish during playback on macOS Metal; defaults to false."},
+                "flush_playback_cache": {"type": "boolean", "description": "Flush Cached Playback cache; defaults to false."},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["layer"],
+                        "properties": {
+                            "layer": {"type": "string"},
+                            "visibility": {"type": "boolean"},
+                            "hide_on_playback": {"type": "boolean"},
+                            "display_type": {"type": "integer", "enum": [0, 1, 2], "description": "0=Normal, 1=Template, 2=Reference."}
+                        },
+                    },
+                }
+            },
+        },
+    },
+    {
+        "name": "maya_import_fbx",
+        "description": "Safely import an existing .fbx prop or motion skeleton from allowlisted directories (export_root, configured asset_roots/texture_roots, or the open scene's directory), stripping any embedded script nodes and returning newly created root transforms, meshes, and joints.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["file_path"],
+            "properties": {
+                "file_path": {"type": "string", "description": "Absolute path to an existing .fbx file inside an allowlisted folder."},
+                "use_namespace": {"type": "boolean", "description": "Import under an isolated namespace; defaults to true."},
+                "namespace": {"type": "string", "description": "Optional explicit safe namespace identifier when use_namespace=true."}
+            },
+        },
+    },
+    {
+        "name": "maya_attach_prop",
+        "description": "Attach or detach a non-joint prop transform to a hand joint or rig controller via a non-destructive parentConstraint (never polluting export skeleton hierarchy or creating extra bindPose nodes), with optional target-local grip translation and Euler rotation offsets.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["prop"],
+            "properties": {
+                "mode": {"type": "string", "enum": ["attach", "detach"], "description": "Defaults to 'attach'."},
+                "prop": {"type": "string", "description": "Prop transform to constrain or detach."},
+                "target": {"type": "string", "description": "Target hand joint or rig controller (required when mode='attach')."},
+                "maintain_offset": {"type": "boolean", "description": "Preserve current world-space offset instead of snapping to local_translate/local_rotate; defaults to false."},
+                "local_translate": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}, "description": "Grip offset [x, y, z] in target's local frame when maintain_offset=false."},
+                "local_rotate": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}, "description": "Grip XYZ Euler offset [rx, ry, rz] in degrees in target's local frame when maintain_offset=false."},
+                "local_scale": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
+            },
+        },
+    },
+    {
+        "name": "maya_audit_biomechanics",
+        "description": "Run a 3D humanoid/primate biomechanical structure & anatomical ROM audit across [frame_start, frame_end]. Checks elbow/knee hinge flexion, candy-wrapper wrist axial twist vs forearm pronation, behind-the-back coronal scapular plane violations, head/neck world pitch hyperextension, and 3D Center-of-Mass (COM) ground support. Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "frame_start": {"type": "number"},
+                "frame_end": {"type": "number"},
+                "step": {"type": "number", "minimum": 0.25, "maximum": 30, "description": "Defaults to 1.0."},
+                "rest_frame": {"type": "number", "description": "Optional explicit T-pose reference frame; defaults to skinCluster bindPreMatrix or frame 0."},
+                "root": {"type": "string", "description": "Optional skeleton root transform/joint."},
+                "namespace": {"type": "string", "description": "Optional character namespace."},
+                "max_wrist_twist_deg": {"type": "number", "minimum": 5, "maximum": 180, "description": "Max allowed axial wrist twist relative to forearm; defaults to 38."},
+                "max_wrist_swing_deg": {"type": "number", "minimum": 10, "maximum": 180, "description": "Max allowed wrist flexion/deviation swing; defaults to 75."},
+                "max_elbow_flexion_deg": {"type": "number", "minimum": 30, "maximum": 178, "description": "Defaults to 152."},
+                "max_knee_flexion_deg": {"type": "number", "minimum": 30, "maximum": 178, "description": "Defaults to 152."},
+                "max_behind_chest_ratio": {"type": "number", "minimum": -0.5, "maximum": 1.5, "description": "Max allowed backward wrist excursion behind chest plane as fraction of arm length; defaults to 0.25."},
+                "max_head_pitch_deg": {"type": "number", "minimum": 5, "maximum": 120, "description": "Max allowed world head pitch angle; defaults to 40."}
+            },
+        },
+    },
+    {
+        "name": "maya_transfer_animation",
+        "description": "Bridge animation between a Control-Rig master scene (e.g. AdvancedSkeleton MotionSystem) and a skinned game/cloth delivery scene across namespaces. 'export_baked_skeleton' non-destructively samples evaluated DeformationSystem joints into export_root/snapshots/<filename>.anim.json while excluding dynamic bones (defaults to ['Tail*', 'hair*']); 'apply_to_skeleton' maps and applies the snapshot onto the target skeleton by canonical joint name with Euler filtering.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["mode", "filename"],
+            "properties": {
+                "mode": {"type": "string", "enum": ["export_baked_skeleton", "apply_to_skeleton"]},
+                "filename": {"type": "string", "description": "Snapshot filename under export_root/snapshots/; .anim.json is appended when omitted."},
+                "skeleton_root": {"type": "string", "description": "Source DeformationSystem root joint (required when mode='export_baked_skeleton')."},
+                "target_root": {"type": "string", "description": "Optional target skeleton root joint when mode='apply_to_skeleton'."},
+                "target_namespace": {"type": "string", "description": "Optional target character namespace (e.g. 'mokey_adv_T') when mode='apply_to_skeleton'."},
+                "frame_start": {"type": "number"},
+                "frame_end": {"type": "number"},
+                "exclude_patterns": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Glob patterns of dynamic joint names to exclude; defaults to ['Tail*', 'hair*']."
+                }
+            },
+        },
     },
 ]
 
@@ -813,7 +911,7 @@ def _handle(message):
     if method == "initialize":
         requested_version = params.get("protocolVersion")
         protocol_version = requested_version if isinstance(requested_version, str) and requested_version else DEFAULT_PROTOCOL_VERSION
-        return {"protocolVersion": protocol_version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "maya-codex-bridge", "version": "0.3.1"}}
+        return {"protocolVersion": protocol_version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "maya-codex-bridge", "version": "0.4.0"}}
     if method in ("notifications/initialized", "notifications/cancelled"):
         return {}
     if method == "tools/list":

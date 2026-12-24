@@ -89,10 +89,19 @@ def main():
             "maya_verify_exported_fbx",
             "maya_save_scene_as",
             "maya_undo",
+            "maya_set_display_layers",
+            "maya_import_fbx",
+            "maya_attach_prop",
+            "maya_audit_biomechanics",
+            "maya_transfer_animation",
         }
         assert required.issubset(names), names
-        assert len(names) == 43, f"Expected 43 tools, got {len(names)}"
+        assert len(names) == 48, f"Expected 48 tools, got {len(names)}"
         schemas = {tool["name"]: tool["inputSchema"] for tool in tools["result"]["tools"]}
+        assert "top" in schemas["maya_capture_viewport"]["properties"]["review_view"]["enum"]
+        assert schemas["maya_import_fbx"]["required"] == ["file_path"]
+        assert schemas["maya_attach_prop"]["required"] == ["prop"]
+        assert schemas["maya_transfer_animation"]["required"] == ["mode", "filename"]
         assert schemas["maya_set_uvs"]["required"] == ["mesh", "uvs", "face_uvs"]
         assert schemas["maya_export_uv_snapshot"]["properties"]["width"]["maximum"] == 8192
         assert "texture_path" in schemas["maya_assign_file_texture"]["required"]

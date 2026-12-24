@@ -1,0 +1,4 @@
+interface:
+  display_name: "Maya 3D 生物力学控制器动画与视频提取"
+  short_description: "基于绑定控制器、真人视频 3D 骨骼/掌心法线提取与生物力学限位校验制作自然 3D 角色动画"
+  default_prompt: "使用 $biomechanical-control-rig-animation 在控制器母场景中结合 3D 生物力学校验（maya_audit_biomechanics）、参考视频三维提取与四视角实拍审片制作或精修角色动画。"

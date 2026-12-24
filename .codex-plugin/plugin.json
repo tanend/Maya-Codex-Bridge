@@ -1,7 +1,7 @@
 {
   "name": "maya-codex-bridge",
-  "version": "0.3.1+codex.20261224221800",
-  "description": "Authenticated, constrained local MCP control for Autodesk Maya 2027 modeling, character animation authoring & review, bind-pose diagnostics, UV editing, textures, and verified FBX delivery.",
+  "version": "0.4.0+codex.20261225010000",
+  "description": "Authenticated, constrained local MCP control for Autodesk Maya 2027 modeling, control-rig biomechanical character animation, video-assisted 3D motion authoring, bind-pose diagnostics, UV editing, textures, and verified FBX delivery.",
   "author": {
     "name": "MonkeyNote local tools"
   },

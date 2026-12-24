@@ -9,6 +9,7 @@ MEL/Python received from a client.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import fnmatch
 import hmac
 import json
 import math
@@ -32,7 +33,7 @@ import maya.OpenMaya as om1
 import maya.OpenMayaMPx as ompx
 
 
-PLUGIN_VERSION = "0.3.1"
+PLUGIN_VERSION = "0.4.0"
 DEFAULT_CONFIG_PATH = Path.home() / ".maya_codex_bridge" / "config.json"
 MAX_REQUEST_BYTES = 12_000_000
 MAX_VERTICES = 200_000
@@ -94,6 +95,10 @@ def _load_config():
     if not isinstance(texture_roots, list) or not texture_roots or any(not isinstance(value, str) or not value for value in texture_roots):
         raise BridgeError("Bridge 配置中的 texture_roots 必须是至少包含一个文件夹路径的数组。")
     data["texture_roots"] = [str(Path(value).expanduser().resolve()) for value in texture_roots]
+    asset_roots = data.get("asset_roots", [])
+    if not isinstance(asset_roots, list) or any(not isinstance(value, str) or not value for value in asset_roots):
+        raise BridgeError("Bridge 配置中的 asset_roots 必须是文件夹路径字符串数组。")
+    data["asset_roots"] = [str(Path(value).expanduser().resolve()) for value in asset_roots]
     return data
 
 
@@ -3605,6 +3610,7 @@ REVIEW_VIEW_ANGLES = {
     "side": (90.0, 4.0),
     "left_side": (-90.0, 4.0),
     "back": (180.0, 4.0),
+    "top": (0.0, 88.0),
     "three_quarter": (36.0, 14.0),
     "oblique_side": (66.0, 10.0),
 }
@@ -4331,6 +4337,1000 @@ def _undo_last_action(_payload):
     return {"undone": undo_name, "currentTime": current}
 
 
+# ==================== v0.4.0 显示层诊断修复、白名单导入、非破坏挂接、3D 生物力学校验与跨命名空间迁移 ====================
+
+def _read_display_layer_state(layer):
+    """读取单个 displayLayer 的可见性、播放隐藏状态、显示类型与成员数量。"""
+    vis = True
+    hide_on_playback = False
+    display_type = 0
+    if cmds.objExists(f"{layer}.visibility"):
+        vis = bool(cmds.getAttr(f"{layer}.visibility"))
+    if cmds.objExists(f"{layer}.hideOnPlayback"):
+        hide_on_playback = bool(cmds.getAttr(f"{layer}.hideOnPlayback"))
+    elif cmds.objExists(f"{layer}.playback"):
+        hide_on_playback = not bool(cmds.getAttr(f"{layer}.playback"))
+    if cmds.objExists(f"{layer}.displayType"):
+        display_type = int(cmds.getAttr(f"{layer}.displayType"))
+    members = []
+    if hasattr(cmds, "editDisplayLayerMembers"):
+        try:
+            members = cmds.editDisplayLayerMembers(layer, query=True, fullNames=True) or []
+        except Exception:
+            members = []
+    return {
+        "layer": layer,
+        "isDefault": layer == "defaultLayer",
+        "visibility": vis,
+        "hideOnPlayback": hide_on_playback,
+        "playbackVisible": not hide_on_playback,
+        "displayType": display_type,
+        "memberCount": len(members),
+    }
+
+
+def _set_display_layers(payload):
+    """读取或修复场景显示层（特别是开启播放期间可见性 P 列），可选关闭 macOS Metal GPU 变形覆盖并刷新播放缓存。"""
+    enable_all_playback = payload.get("enable_all_playback", False)
+    disable_gpu_override = payload.get("disable_gpu_override", False)
+    flush_cache = payload.get("flush_playback_cache", False)
+    edits = payload.get("edits") or []
+
+    for flag_name, flag_val in (
+        ("enable_all_playback", enable_all_playback),
+        ("disable_gpu_override", disable_gpu_override),
+        ("flush_playback_cache", flush_cache),
+    ):
+        if not isinstance(flag_val, bool):
+            raise BridgeError(f"{flag_name} 必须是布尔值。")
+    if not isinstance(edits, list):
+        raise BridgeError("edits 必须是数组。")
+
+    all_layers = sorted(cmds.ls(type="displayLayer") or [])
+    validated_edits = []
+    for idx, item in enumerate(edits):
+        if not isinstance(item, dict):
+            raise BridgeError(f"edits[{idx}] 必须是对象。")
+        lname = item.get("layer")
+        if not isinstance(lname, str) or lname not in all_layers:
+            raise BridgeError(f"显示层不存在：{lname!r}")
+        vis = item.get("visibility")
+        if vis is not None and not isinstance(vis, bool):
+            raise BridgeError(f"edits[{idx}].visibility 必须是布尔值。")
+        hop = item.get("hide_on_playback")
+        if hop is not None and not isinstance(hop, bool):
+            raise BridgeError(f"edits[{idx}].hide_on_playback 必须是布尔值。")
+        dtype = item.get("display_type")
+        if dtype is not None and (not isinstance(dtype, int) or isinstance(dtype, bool) or dtype not in (0, 1, 2)):
+            raise BridgeError(f"edits[{idx}].display_type 必须是 0 (Normal)、1 (Template) 或 2 (Reference)。")
+        validated_edits.append((lname, vis, hop, dtype))
+
+    modified_layers = []
+    gpu_override_changed = False
+    cache_flushed = False
+    if enable_all_playback or validated_edits or disable_gpu_override or flush_cache:
+        with _atomic_undo_chunk("MayaCodexBridgeSetDisplayLayers") as state:
+            if enable_all_playback:
+                for layer in all_layers:
+                    if layer == "defaultLayer":
+                        continue
+                    if cmds.objExists(f"{layer}.hideOnPlayback") and bool(cmds.getAttr(f"{layer}.hideOnPlayback")):
+                        state["mutated"] = True
+                        cmds.setAttr(f"{layer}.hideOnPlayback", False)
+                        modified_layers.append(layer)
+                    if cmds.objExists(f"{layer}.playback") and not bool(cmds.getAttr(f"{layer}.playback")):
+                        state["mutated"] = True
+                        cmds.setAttr(f"{layer}.playback", True)
+                        if layer not in modified_layers:
+                            modified_layers.append(layer)
+            for lname, vis, hop, dtype in validated_edits:
+                if lname == "defaultLayer" and dtype is not None and dtype != 0:
+                    raise BridgeError("拒绝修改 defaultLayer 的 display_type。")
+                if vis is not None and cmds.objExists(f"{lname}.visibility"):
+                    state["mutated"] = True
+                    cmds.setAttr(f"{lname}.visibility", bool(vis))
+                if hop is not None:
+                    if cmds.objExists(f"{lname}.hideOnPlayback"):
+                        state["mutated"] = True
+                        cmds.setAttr(f"{lname}.hideOnPlayback", bool(hop))
+                    if cmds.objExists(f"{lname}.playback"):
+                        state["mutated"] = True
+                        cmds.setAttr(f"{lname}.playback", not bool(hop))
+                if dtype is not None and cmds.objExists(f"{lname}.displayType"):
+                    state["mutated"] = True
+                    cmds.setAttr(f"{lname}.displayType", int(dtype))
+                if lname not in modified_layers:
+                    modified_layers.append(lname)
+            if disable_gpu_override and hasattr(cmds, "evaluator"):
+                try:
+                    if bool(cmds.evaluator(name="deformer", query=True, enable=True)):
+                        cmds.evaluator(name="deformer", enable=False)
+                        gpu_override_changed = True
+                except Exception:
+                    pass
+            if flush_cache and hasattr(cmds, "cacheEvaluator"):
+                try:
+                    cmds.cacheEvaluator(flushCache="destroy")
+                    cache_flushed = True
+                except Exception:
+                    pass
+
+    eval_mode = "dg"
+    if hasattr(cmds, "evaluationManager"):
+        try:
+            mode_res = cmds.evaluationManager(query=True, mode=True)
+            eval_mode = mode_res[0] if isinstance(mode_res, (list, tuple)) and mode_res else str(mode_res)
+        except Exception:
+            pass
+    gpu_enabled = False
+    if hasattr(cmds, "evaluator"):
+        try:
+            gpu_enabled = bool(cmds.evaluator(name="deformer", query=True, enable=True))
+        except Exception:
+            pass
+
+    return {
+        "layers": [_read_display_layer_state(layer) for layer in all_layers],
+        "modifiedLayers": modified_layers,
+        "evaluationMode": eval_mode,
+        "gpuDeformerOverrideEnabled": gpu_enabled,
+        "gpuOverrideDisabledNow": gpu_override_changed,
+        "playbackCacheFlushed": cache_flushed,
+    }
+
+
+def _allowed_fbx_import_roots():
+    """汇总允许安全导入外部 .fbx 的白名单根目录（包含 export_root、asset_roots、texture_roots 及其所属项目 scenes 目录）。"""
+    config = _load_config()
+    roots = [Path(config["export_root"]).resolve()]
+    for raw in config.get("asset_roots", []) + config.get("texture_roots", []):
+        p = Path(raw).resolve()
+        if p not in roots:
+            roots.append(p)
+        if p.name == "sourceimages":
+            sibling_scenes = (p.parent / "scenes").resolve()
+            if sibling_scenes.is_dir() and sibling_scenes not in roots:
+                roots.append(sibling_scenes)
+    current_scene = cmds.file(query=True, sceneName=True) or ""
+    if current_scene:
+        scene_dir = Path(current_scene).resolve().parent
+        if scene_dir.is_dir() and scene_dir not in roots:
+            roots.append(scene_dir)
+    return roots
+
+
+def _import_fbx(payload):
+    """从受控白名单目录安全导入 .fbx 道具或动捕骨骼，自动清理潜在 script 节点并返回新增层级。"""
+    raw_path = payload.get("file_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise BridgeError("file_path 必须是允许目录内现有 .fbx 文件的绝对路径。")
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        raise BridgeError("file_path 必须是绝对路径。")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as error:
+        raise BridgeError(f"FBX 文件不存在或无法访问：{candidate}") from error
+    if not resolved.is_file() or resolved.suffix.lower() != ".fbx":
+        raise BridgeError(f"file_path 必须指向有效的 .fbx 文件：{resolved}")
+
+    allowed_roots = _allowed_fbx_import_roots()
+    if not any(os.path.commonpath([str(root), str(resolved)]) == str(root) for root in allowed_roots):
+        raise BridgeError(f"FBX 文件不在允许的白名单目录内：{resolved}")
+
+    use_namespace = payload.get("use_namespace", True)
+    if not isinstance(use_namespace, bool):
+        raise BridgeError("use_namespace 必须是布尔值。")
+    raw_ns = payload.get("namespace")
+    if use_namespace:
+        if raw_ns is not None:
+            ns_name = _safe_name(raw_ns, "namespace")
+        else:
+            cleaned = re.sub(r"[^A-Za-z0-9_]", "_", resolved.stem)
+            if not cleaned or not (cleaned[0].isalpha() or cleaned[0] == "_"):
+                cleaned = f"fbx_{cleaned}"
+            ns_name = cleaned
+    else:
+        ns_name = ":"
+
+    if hasattr(cmds, "pluginInfo") and hasattr(cmds, "loadPlugin"):
+        try:
+            if not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
+                cmds.loadPlugin("fbxmaya", quiet=True)
+        except Exception:
+            pass
+
+    before_transforms = set(cmds.ls(type=("transform", "joint"), long=True) or [])
+    before_scripts = set(cmds.ls(type="script") or [])
+    removed_scripts = []
+
+    with _atomic_undo_chunk("MayaCodexBridgeImportFbx") as state:
+        state["mutated"] = True
+        cmds.file(
+            str(resolved),
+            i=True,
+            type="FBX",
+            ignoreVersion=True,
+            mergeNamespacesOnClash=not use_namespace,
+            namespace=ns_name,
+            options="v=0;",
+            preserveReferences=True,
+        )
+        after_scripts = set(cmds.ls(type="script") or [])
+        for scr in sorted(after_scripts - before_scripts):
+            if cmds.objExists(scr):
+                cmds.delete(scr)
+                removed_scripts.append(scr)
+
+    after_transforms = set(cmds.ls(type=("transform", "joint"), long=True) or [])
+    added = sorted(after_transforms - before_transforms)
+    added_set = set(added)
+    root_transforms = []
+    meshes = []
+    joints = []
+    for node in added:
+        parents = cmds.listRelatives(node, parent=True, fullPath=True) or []
+        if not parents or parents[0] not in added_set:
+            root_transforms.append(node)
+        if cmds.nodeType(node) == "joint":
+            joints.append(node)
+        else:
+            shapes = cmds.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True) or []
+            if any(cmds.nodeType(sh) == "mesh" for sh in shapes):
+                meshes.append(node)
+
+    return {
+        "importedPath": str(resolved),
+        "namespace": None if ns_name == ":" else ns_name,
+        "rootTransforms": root_transforms,
+        "meshes": meshes,
+        "joints": joints,
+        "blockedScriptNodes": removed_scripts,
+    }
+
+
+def _euler_xyz_to_row_mat3(rx_deg, ry_deg, rz_deg):
+    """按 Maya 默认 xyz 旋转顺序构建 3x3 行向量旋转矩阵（v' = v * Rx * Ry * Rz）。"""
+    ax, ay, az = math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)
+    cx, sx = math.cos(ax), math.sin(ax)
+    cy, sy = math.cos(ay), math.sin(ay)
+    cz, sz = math.cos(az), math.sin(az)
+    rx = [[1.0, 0.0, 0.0], [0.0, cx, sx], [0.0, -sx, cx]]
+    ry = [[cy, 0.0, -sy], [0.0, 1.0, 0.0], [sy, 0.0, cy]]
+    rz = [[cz, sz, 0.0], [-sz, cz, 0.0], [0.0, 0.0, 1.0]]
+
+    def _mul3(a, b):
+        return [
+            [
+                a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c]
+                for c in range(3)
+            ]
+            for r in range(3)
+        ]
+
+    return _mul3(_mul3(rx, ry), rz)
+
+
+def _orthonormal_world_row_mat4(node):
+    """提取节点去除缩放后的正交化世界 4x4 行主序矩阵，确保道具挂接不发生剪切形变。"""
+    mat16 = _matrix_values(cmds.getAttr(f"{node}.worldMatrix[0]"), f"{node}.worldMatrix[0]")
+    tx, ty, tz = float(mat16[12]), float(mat16[13]), float(mat16[14])
+    r0 = [float(mat16[0]), float(mat16[1]), float(mat16[2])]
+    r1 = [float(mat16[4]), float(mat16[5]), float(mat16[6])]
+    r2 = [float(mat16[8]), float(mat16[9]), float(mat16[10])]
+
+    def _unit(v, fallback):
+        n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        return [v[0] / n, v[1] / n, v[2] / n] if n > 1e-10 else list(fallback)
+
+    u0 = _unit(r0, [1.0, 0.0, 0.0])
+    u1 = _unit(r1, [0.0, 1.0, 0.0])
+    u2 = [
+        u0[1] * u1[2] - u0[2] * u1[1],
+        u0[2] * u1[0] - u0[0] * u1[2],
+        u0[0] * u1[1] - u0[1] * u1[0],
+    ]
+    u2 = _unit(u2, [0.0, 0.0, 1.0])
+    u1 = [
+        u2[1] * u0[2] - u2[2] * u0[1],
+        u2[2] * u0[0] - u2[0] * u0[2],
+        u2[0] * u0[1] - u2[1] * u0[0],
+    ]
+    u1 = _unit(u1, [0.0, 1.0, 0.0])
+    return [
+        u0[0], u0[1], u0[2], 0.0,
+        u1[0], u1[1], u1[2], 0.0,
+        u2[0], u2[1], u2[2], 0.0,
+        tx, ty, tz, 1.0,
+    ]
+
+
+def _mul_row_mat4(a16, b16):
+    """计算两个 4x4 行主序矩阵乘积 A * B。"""
+    out = [0.0] * 16
+    for r in range(4):
+        for c in range(4):
+            out[r * 4 + c] = (
+                a16[r * 4 + 0] * b16[0 * 4 + c]
+                + a16[r * 4 + 1] * b16[1 * 4 + c]
+                + a16[r * 4 + 2] * b16[2 * 4 + c]
+                + a16[r * 4 + 3] * b16[3 * 4 + c]
+            )
+    return out
+
+
+def _attach_prop(payload):
+    """使用非破坏性 parentConstraint 将外部道具 transform 挂接到手腕关节或控制器，不污染导出骨骼树与 bindPose。"""
+    mode = payload.get("mode", "attach")
+    if mode not in ("attach", "detach"):
+        raise BridgeError("mode 只能是 'attach' 或 'detach'。")
+    prop = _existing_transform(payload.get("prop"), "道具对象")
+    if cmds.nodeType(prop) == "joint":
+        raise BridgeError(f"拒绝把骨骼关节当作外部道具挂接：{prop}")
+
+    existing_constraints = []
+    for ctype in ("parentConstraint", "pointConstraint", "orientConstraint"):
+        found = cmds.listConnections(prop, source=True, destination=False, type=ctype) or []
+        for item in found:
+            if item not in existing_constraints:
+                existing_constraints.append(item)
+
+    if mode == "detach":
+        removed = []
+        with _atomic_undo_chunk("MayaCodexBridgeDetachProp") as state:
+            for cnode in existing_constraints:
+                if cmds.objExists(cnode):
+                    state["mutated"] = True
+                    cmds.delete(cnode)
+                    removed.append(cnode)
+        return {"mode": "detach", "prop": prop, "removedConstraints": removed}
+
+    target = _existing_transform(payload.get("target"), "挂接目标控制器或骨骼")
+    if target == prop or target.startswith(f"{prop}|"):
+        raise BridgeError("挂接目标不能是道具自身或其子节点。")
+    maintain_offset = payload.get("maintain_offset", False)
+    if not isinstance(maintain_offset, bool):
+        raise BridgeError("maintain_offset 必须是布尔值。")
+
+    local_translate = _number_vector(payload.get("local_translate", [0.0, 0.0, 0.0]), "local_translate")
+    local_rotate = _number_vector(payload.get("local_rotate", [0.0, 0.0, 0.0]), "local_rotate")
+    local_scale = None
+    if payload.get("local_scale") is not None:
+        local_scale = _number_vector(payload["local_scale"], "local_scale")
+        if any(v <= 0.0 for v in local_scale):
+            raise BridgeError("local_scale 的每一项都必须大于 0。")
+
+    with _atomic_undo_chunk("MayaCodexBridgeAttachProp") as state:
+        state["mutated"] = True
+        for cnode in existing_constraints:
+            if cmds.objExists(cnode):
+                cmds.delete(cnode)
+        if not maintain_offset:
+            rmat = _euler_xyz_to_row_mat3(local_rotate[0], local_rotate[1], local_rotate[2])
+            local_mat16 = [
+                rmat[0][0], rmat[0][1], rmat[0][2], 0.0,
+                rmat[1][0], rmat[1][1], rmat[1][2], 0.0,
+                rmat[2][0], rmat[2][1], rmat[2][2], 0.0,
+                local_translate[0], local_translate[1], local_translate[2], 1.0,
+            ]
+            target_mat16 = _orthonormal_world_row_mat4(target)
+            prop_world_mat16 = _mul_row_mat4(local_mat16, target_mat16)
+            cmds.xform(prop, worldSpace=True, matrix=prop_world_mat16)
+        if local_scale is not None:
+            cmds.setAttr(f"{prop}.scale", *local_scale, type="double3")
+        created_con = cmds.parentConstraint(target, prop, maintainOffset=True)[0]
+        if hasattr(cmds, "currentTime"):
+            cmds.currentTime(float(cmds.currentTime(query=True)), edit=True, update=True)
+
+    world_pos, world_quat = _matrix_to_translation_and_quaternion(
+        _matrix_values(cmds.getAttr(f"{prop}.worldMatrix[0]"), f"{prop}.worldMatrix[0]")
+    )
+    return {
+        "mode": "attach",
+        "prop": prop,
+        "target": target,
+        "constraint": created_con,
+        "maintainOffset": maintain_offset,
+        "localTranslate": local_translate,
+        "localRotate": local_rotate,
+        "worldPosition": world_pos,
+        "worldQuaternion": world_quat,
+    }
+
+
+HUMAN_LIMB_CANDIDATES = {
+    "pelvis": ("Root_M", "Hips", "Pelvis", "root", "pelvis"),
+    "spine": ("Spine1_M", "Spine", "spine_01"),
+    "chest": ("Chest_M", "Spine2", "Chest", "spine_02", "spine_03"),
+    "neck": ("Neck_M", "Neck", "neck_01"),
+    "head": ("Head_M", "Head", "head"),
+    "clavicle_l": ("Scapula_L", "LeftShoulder", "Clavicle_L", "clavicle_l"),
+    "upperarm_l": ("Shoulder_L", "LeftArm", "UpperArm_L", "upperarm_l"),
+    "forearm_l": ("Elbow_L", "LeftForeArm", "LowerArm_L", "lowerarm_l"),
+    "wrist_l": ("Wrist_L", "LeftHand", "Hand_L", "hand_l"),
+    "midfinger_l": ("MiddleFinger1_L", "IndexFinger1_L", "LeftHandMiddle1", "middle_01_l"),
+    "clavicle_r": ("Scapula_R", "RightShoulder", "Clavicle_R", "clavicle_r"),
+    "upperarm_r": ("Shoulder_R", "RightArm", "UpperArm_R", "upperarm_r"),
+    "forearm_r": ("Elbow_R", "RightForeArm", "LowerArm_R", "lowerarm_r"),
+    "wrist_r": ("Wrist_R", "RightHand", "Hand_R", "hand_r"),
+    "midfinger_r": ("MiddleFinger1_R", "IndexFinger1_R", "RightHandMiddle1", "middle_01_r"),
+    "thigh_l": ("Hip_L", "LeftUpLeg", "Thigh_L", "thigh_l"),
+    "shin_l": ("Knee_L", "LeftLeg", "Calf_L", "calf_l"),
+    "ankle_l": ("Ankle_L", "LeftFoot", "Foot_L", "foot_l"),
+    "toes_l": ("Toes_L", "LeftToeBase", "Ball_L", "ball_l"),
+    "thigh_r": ("Hip_R", "RightUpLeg", "Thigh_R", "thigh_r"),
+    "shin_r": ("Knee_R", "RightLeg", "Calf_R", "calf_r"),
+    "ankle_r": ("Ankle_R", "RightFoot", "Foot_R", "foot_r"),
+    "toes_r": ("Toes_R", "RightToeBase", "Ball_R", "ball_r"),
+}
+
+
+def _vec3_sub(a, b):
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+
+
+def _vec3_dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _vec3_cross(a, b):
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+
+
+def _vec3_unit(v):
+    n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    return [v[0] / n, v[1] / n, v[2] / n] if n > 1e-10 else [0.0, 0.0, 0.0]
+
+
+def _quat_conjugate(q):
+    return [-q[0], -q[1], -q[2], q[3]]
+
+
+def _quat_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+
+
+def _quat_rotate_vec(q, v):
+    """使用从行主序转列主序提取的标准单位四元数旋转三维向量 v' = q * v * q^*。"""
+    qv = [v[0], v[1], v[2], 0.0]
+    res = _quat_mul(_quat_mul(q, qv), _quat_conjugate(q))
+    return [res[0], res[1], res[2]]
+
+
+def _swing_twist_around_axis_deg(q_delta, axis_unit):
+    """将相对四元数 q_delta 沿指定单位轴分解为轴向扭转角（Twist）与摆动角（Swing），单位为度。"""
+    qx, qy, qz, qw = q_delta
+    if qw < 0.0:
+        qx, qy, qz, qw = -qx, -qy, -qz, -qw
+    proj = qx * axis_unit[0] + qy * axis_unit[1] + qz * axis_unit[2]
+    tx, ty, tz = axis_unit[0] * proj, axis_unit[1] * proj, axis_unit[2] * proj
+    t_norm = math.sqrt(tx * tx + ty * ty + tz * tz + qw * qw)
+    if t_norm < 1e-10:
+        q_twist = [0.0, 0.0, 0.0, 1.0]
+        twist_deg = 0.0
+    else:
+        q_twist = [tx / t_norm, ty / t_norm, tz / t_norm, qw / t_norm]
+        twist_deg = math.degrees(2.0 * math.atan2(abs(proj), max(1e-12, qw)))
+    q_swing = _quat_mul(q_delta, _quat_conjugate(q_twist))
+    swing_w = min(1.0, max(0.0, abs(q_swing[3])))
+    swing_deg = math.degrees(2.0 * math.acos(swing_w))
+    return twist_deg, swing_deg
+
+
+def _resolve_humanoid_skeleton_for_audit(root=None, namespace=None):
+    """自动识别场景中的变形骨骼链（优先排除 MotionSystem 内部 IKX/FKX 辅助关节，锁定真实变形骨架）。"""
+    root_long = _existing_transform(root, "root") if root is not None else None
+    ns_prefix = f"{namespace.strip().strip(':')}:" if isinstance(namespace, str) and namespace.strip() else None
+
+    all_joints = cmds.ls(type="joint", long=True) or []
+    filtered = []
+    for jnt in all_joints:
+        if root_long and not (jnt == root_long or jnt.startswith(f"{root_long}|")):
+            continue
+        if "|MotionSystem|" in jnt or "|FitSkeleton|" in jnt:
+            continue
+        short = jnt.rsplit("|", 1)[-1]
+        if ns_prefix and not short.startswith(ns_prefix):
+            continue
+        filtered.append(jnt)
+    if not filtered:
+        filtered = list(all_joints)
+
+    by_canonical = {}
+    for jnt in filtered:
+        short = jnt.rsplit("|", 1)[-1]
+        canonical = short.split(":")[-1]
+        # 若同名存在多个，优先选择位于 DeformationSystem 下或路径最短的主骨骼
+        prev = by_canonical.get(canonical)
+        if prev is None or ("|DeformationSystem|" in jnt and "|DeformationSystem|" not in prev):
+            by_canonical[canonical] = jnt
+
+    resolved = {}
+    for slot, aliases in HUMAN_LIMB_CANDIDATES.items():
+        for alias in aliases:
+            if alias in by_canonical:
+                resolved[slot] = by_canonical[alias]
+                break
+    return resolved
+
+
+def _try_bind_pose_world_state(joint_dag):
+    """尝试从关联的 skinCluster.bindPreMatrix 反求关节真实 T-Pose 世界位置与四元数（无蒙皮时返回 None）。"""
+    if not hasattr(cmds, "listConnections"):
+        return None
+    conns = cmds.listConnections(f"{joint_dag}.worldMatrix[0]", source=False, destination=True, plugs=True, type="skinCluster") or []
+    for plug in conns:
+        matched = re.search(r"^([^.]+)\.matrix\[(\d+)\]$", plug)
+        if not matched:
+            continue
+        cluster, idx = matched.group(1), int(matched.group(2))
+        bpm_plug = f"{cluster}.bindPreMatrix[{idx}]"
+        if not cmds.objExists(bpm_plug):
+            continue
+        try:
+            inv_mat = om2.MMatrix(_matrix_values(cmds.getAttr(bpm_plug), bpm_plug))
+            world_mat = [float(v) for v in inv_mat.inverse()]
+            return _matrix_to_translation_and_quaternion(world_mat)
+        except Exception:
+            continue
+    return None
+
+
+def _audit_biomechanics(payload):
+    """跨帧执行 3D 灵长类/人形生物力学结构审计（只读）：检测肘膝单轴铰链违例、手腕拧麻花自旋、手臂反折背后、怪异仰头及质心失衡。"""
+    time_info = _get_time_info({})
+    f_start = _finite_number(payload.get("frame_start", time_info["playbackMin"]), "frame_start")
+    f_end = _finite_number(payload.get("frame_end", time_info["playbackMax"]), "frame_end")
+    step = _finite_number(payload.get("step", 1.0), "step", minimum=0.25, maximum=30.0)
+    if f_start > f_end:
+        raise BridgeError("frame_start 不能大于 frame_end。")
+
+    max_wrist_twist = _finite_number(payload.get("max_wrist_twist_deg", 38.0), "max_wrist_twist_deg", minimum=5.0, maximum=180.0)
+    max_wrist_swing = _finite_number(payload.get("max_wrist_swing_deg", 75.0), "max_wrist_swing_deg", minimum=10.0, maximum=180.0)
+    max_elbow_flexion = _finite_number(payload.get("max_elbow_flexion_deg", 152.0), "max_elbow_flexion_deg", minimum=30.0, maximum=178.0)
+    max_knee_flexion = _finite_number(payload.get("max_knee_flexion_deg", 152.0), "max_knee_flexion_deg", minimum=30.0, maximum=178.0)
+    max_hyperext = _finite_number(payload.get("max_hyperextension_deg", 6.0), "max_hyperextension_deg", minimum=0.0, maximum=45.0)
+    max_behind_chest_ratio = _finite_number(payload.get("max_behind_chest_ratio", 0.25), "max_behind_chest_ratio", minimum=-0.5, maximum=1.5)
+    max_head_pitch = _finite_number(payload.get("max_head_pitch_deg", 40.0), "max_head_pitch_deg", minimum=5.0, maximum=120.0)
+
+    resolved = _resolve_humanoid_skeleton_for_audit(payload.get("root"), payload.get("namespace"))
+    required_core = ("pelvis", "chest", "head", "upperarm_l", "forearm_l", "wrist_l", "upperarm_r", "forearm_r", "wrist_r")
+    missing_core = [k for k in required_core if k not in resolved]
+    if missing_core:
+        raise BridgeError(f"当前场景未能自动匹配以下核心人形骨骼槽位：{missing_core}。已识别：{resolved}")
+
+    sample_frames = []
+    cur = f_start
+    while cur <= f_end + 1e-6 and len(sample_frames) < 2000:
+        sample_frames.append(round(cur, 4))
+        cur += step
+
+    rest_frame = payload.get("rest_frame")
+    if rest_frame is not None:
+        rest_frame = _finite_number(rest_frame, "rest_frame")
+
+    # 采集 T-Pose / 基准帧各骨骼的世界坐标与四元数，供无坐标系依赖的相对旋转分解
+    rest_world = {}
+    with _without_undo_and_restore_time(rest_frame if rest_frame is not None else 0.0):
+        for slot, jdag in resolved.items():
+            bp_state = None if rest_frame is not None else _try_bind_pose_world_state(jdag)
+            if bp_state is not None:
+                rest_world[slot] = bp_state
+            else:
+                mat = _matrix_values(cmds.getAttr(f"{jdag}.worldMatrix[0]"), f"{jdag}.worldMatrix[0]")
+                rest_world[slot] = _matrix_to_translation_and_quaternion(mat)
+
+    # 推断角色在基准姿态下的正面水平朝向（优先由双脚踝->脚趾矢量推导，回退为 +Z）
+    rest_fwd = [0.0, 0.0, 1.0]
+    if "ankle_l" in rest_world and "toes_l" in rest_world:
+        foot_v = _vec3_sub(rest_world["toes_l"][0], rest_world["ankle_l"][0])
+        foot_horiz = [foot_v[0], 0.0, foot_v[2]]
+        if math.hypot(foot_horiz[0], foot_horiz[2]) > 1e-4:
+            rest_fwd = _vec3_unit(foot_horiz)
+
+    # 计算基准局部相对四元数 q_local_rest = q_parent_rest^* * q_child_rest 及基准局部前臂轴
+    def _rest_rel_quat(parent_slot, child_slot):
+        qp = rest_world[parent_slot][1]
+        qc = rest_world[child_slot][1]
+        return _quat_mul(_quat_conjugate(qp), qc)
+
+    rest_wrist_rel = {
+        "L": _rest_rel_quat("forearm_l", "wrist_l"),
+        "R": _rest_rel_quat("forearm_r", "wrist_r"),
+    }
+    rest_forearm_axis_local = {}
+    for side, fa_s, wr_s in (("L", "forearm_l", "wrist_l"), ("R", "forearm_r", "wrist_r")):
+        fa_pos, fa_q = rest_world[fa_s]
+        wr_pos, _ = rest_world[wr_s]
+        fa_dir_world = _vec3_unit(_vec3_sub(wr_pos, fa_pos))
+        # 转入 forearm 基准局部空间：v_local = q_fa^* * v_world * q_fa
+        rest_forearm_axis_local[side] = _vec3_unit(_quat_rotate_vec(_quat_conjugate(fa_q), fa_dir_world))
+
+    violations = {
+        "wristRomViolations": [],
+        "elbowHingeViolations": [],
+        "kneeHingeViolations": [],
+        "coronalDepthViolations": [],
+        "headNeckViolations": [],
+        "balanceWarnings": [],
+    }
+    stats = {
+        "leftArm": {"maxWristTwistDeg": 0.0, "maxWristSwingDeg": 0.0, "minElbowBendDeg": 180.0, "maxElbowBendDeg": 0.0, "minChestForwardRatio": 99.0},
+        "rightArm": {"maxWristTwistDeg": 0.0, "maxWristSwingDeg": 0.0, "minElbowBendDeg": 180.0, "maxElbowBendDeg": 0.0, "minChestForwardRatio": 99.0},
+        "headNeck": {"maxAbsHeadWorldPitchDeg": 0.0, "maxHeadChestAngleDeg": 0.0},
+    }
+
+    with _without_undo_and_restore_time(sample_frames[0]):
+        for fr in sample_frames:
+            cmds.currentTime(fr, edit=True, update=True)
+            cur_w = {}
+            for slot, jdag in resolved.items():
+                mat = _matrix_values(cmds.getAttr(f"{jdag}.worldMatrix[0]"), f"{jdag}.worldMatrix[0]")
+                cur_w[slot] = _matrix_to_translation_and_quaternion(mat)
+
+            # 1. 实时胸廓正面朝向与头部世界俯仰角检查
+            chest_pos, chest_q = cur_w["chest"]
+            q_chest_delta = _quat_mul(chest_q, _quat_conjugate(rest_world["chest"][1]))
+            chest_fwd = _vec3_unit(_quat_rotate_vec(q_chest_delta, rest_fwd))
+
+            head_pos, head_q = cur_w["head"]
+            q_head_delta = _quat_mul(head_q, _quat_conjugate(rest_world["head"][1]))
+            head_fwd = _vec3_unit(_quat_rotate_vec(q_head_delta, rest_fwd))
+            head_pitch_deg = -math.degrees(math.asin(max(-1.0, min(1.0, head_fwd[1]))))
+            head_chest_deg = _quat_angle_deg(
+                _quat_mul(_quat_conjugate(chest_q), head_q),
+                _rest_rel_quat("chest", "head"),
+            )
+            stats["headNeck"]["maxAbsHeadWorldPitchDeg"] = max(stats["headNeck"]["maxAbsHeadWorldPitchDeg"], abs(head_pitch_deg))
+            stats["headNeck"]["maxHeadChestAngleDeg"] = max(stats["headNeck"]["maxHeadChestAngleDeg"], head_chest_deg)
+            if abs(head_pitch_deg) > max_head_pitch or head_chest_deg > 72.0:
+                violations["headNeckViolations"].append({
+                    "frame": fr,
+                    "headWorldPitchDeg": round(head_pitch_deg, 2),
+                    "headToChestDeltaDeg": round(head_chest_deg, 2),
+                })
+
+            # 2. 左右上肢：肘部内角 + 手腕轴向自旋（防拧麻花）+ 胸廓冠状面 3D 深度（防反掰到后背）
+            for side, label_key, up_s, fa_s, wr_s in (
+                ("L", "leftArm", "upperarm_l", "forearm_l", "wrist_l"),
+                ("R", "rightArm", "upperarm_r", "forearm_r", "wrist_r"),
+            ):
+                sh_p, _ = cur_w[up_s]
+                el_p, el_q = cur_w[fa_s]
+                wr_p, wr_q = cur_w[wr_s]
+
+                v_up = _vec3_sub(el_p, sh_p)
+                v_low = _vec3_sub(wr_p, el_p)
+                len_up = math.sqrt(_vec3_dot(v_up, v_up))
+                len_low = math.sqrt(_vec3_dot(v_low, v_low))
+                arm_len = max(1e-5, len_up + len_low)
+                cos_bend = max(-1.0, min(1.0, _vec3_dot(_vec3_unit(v_up), _vec3_unit(v_low))))
+                # 伸直为 0°，折叠弯曲为正角度
+                elbow_bend_deg = math.degrees(math.acos(cos_bend))
+                stats[label_key]["minElbowBendDeg"] = min(stats[label_key]["minElbowBendDeg"], elbow_bend_deg)
+                stats[label_key]["maxElbowBendDeg"] = max(stats[label_key]["maxElbowBendDeg"], elbow_bend_deg)
+                if elbow_bend_deg > max_elbow_flexion:
+                    violations["elbowHingeViolations"].append({
+                        "frame": fr,
+                        "side": side,
+                        "issue": "elbowOverFlexion",
+                        "bendDeg": round(elbow_bend_deg, 2),
+                    })
+
+                # 手腕相对前臂的轴向扭转（Twist）与屈伸偏摆（Swing）分解
+                q_wr_rel_cur = _quat_mul(_quat_conjugate(el_q), wr_q)
+                q_wr_change = _quat_mul(_quat_conjugate(rest_wrist_rel[side]), q_wr_rel_cur)
+                twist_deg, swing_deg = _swing_twist_around_axis_deg(q_wr_change, rest_forearm_axis_local[side])
+                stats[label_key]["maxWristTwistDeg"] = max(stats[label_key]["maxWristTwistDeg"], twist_deg)
+                stats[label_key]["maxWristSwingDeg"] = max(stats[label_key]["maxWristSwingDeg"], swing_deg)
+                if twist_deg > max_wrist_twist or swing_deg > max_wrist_swing:
+                    violations["wristRomViolations"].append({
+                        "frame": fr,
+                        "side": side,
+                        "wristAxialTwistDeg": round(twist_deg, 2),
+                        "wristSwingDeg": round(swing_deg, 2),
+                    })
+
+                # 肩胛/胸廓冠状面 3D 深度检查：手腕相对胸心的前向投影比
+                rel_wr = _vec3_sub(wr_p, chest_pos)
+                fwd_ratio = _vec3_dot(rel_wr, chest_fwd) / arm_len
+                stats[label_key]["minChestForwardRatio"] = min(stats[label_key]["minChestForwardRatio"], fwd_ratio)
+                if fwd_ratio < -max_behind_chest_ratio:
+                    violations["coronalDepthViolations"].append({
+                        "frame": fr,
+                        "side": side,
+                        "wristForwardOverArmLen": round(fwd_ratio, 3),
+                        "threshold": round(-max_behind_chest_ratio, 3),
+                    })
+
+            # 3. 双腿膝盖弯曲度与 3D 质心（COM）支撑面检查
+            for side, th_s, sh_s, ak_s in (("L", "thigh_l", "shin_l", "ankle_l"), ("R", "thigh_r", "shin_r", "ankle_r")):
+                if th_s in cur_w and sh_s in cur_w and ak_s in cur_w:
+                    v1 = _vec3_unit(_vec3_sub(cur_w[sh_s][0], cur_w[th_s][0]))
+                    v2 = _vec3_unit(_vec3_sub(cur_w[ak_s][0], cur_w[sh_s][0]))
+                    knee_bend_deg = math.degrees(math.acos(max(-1.0, min(1.0, _vec3_dot(v1, v2)))))
+                    if knee_bend_deg > max_knee_flexion:
+                        violations["kneeHingeViolations"].append({
+                            "frame": fr,
+                            "side": side,
+                            "bendDeg": round(knee_bend_deg, 2),
+                        })
+
+            if "ankle_l" in cur_w and "ankle_r" in cur_w:
+                pel_p = cur_w["pelvis"][0]
+                com = [
+                    0.45 * pel_p[0] + 0.35 * chest_pos[0] + 0.20 * head_pos[0],
+                    0.45 * pel_p[1] + 0.35 * chest_pos[1] + 0.20 * head_pos[1],
+                    0.45 * pel_p[2] + 0.35 * chest_pos[2] + 0.20 * head_pos[2],
+                ]
+                al = cur_w["ankle_l"][0]
+                ar = cur_w["ankle_r"][0]
+                foot_span = max(0.25, math.hypot(al[0] - ar[0], al[2] - ar[2]))
+                mid_x, mid_z = 0.5 * (al[0] + ar[0]), 0.5 * (al[2] + ar[2])
+                com_offset = math.hypot(com[0] - mid_x, com[2] - mid_z)
+                if com_offset > foot_span * 1.15:
+                    violations["balanceWarnings"].append({
+                        "frame": fr,
+                        "comHorizontalOffset": round(com_offset, 3),
+                        "footSpan": round(foot_span, 3),
+                    })
+
+    # 对每类违例按严重度截取前 25 条返回，保持报告精炼可读
+    total_hard_violations = (
+        len(violations["wristRomViolations"])
+        + len(violations["elbowHingeViolations"])
+        + len(violations["kneeHingeViolations"])
+        + len(violations["coronalDepthViolations"])
+        + len(violations["headNeckViolations"])
+    )
+    trimmed_violations = {k: v[:25] for k, v in violations.items()}
+    violation_counts = {k: len(v) for k, v in violations.items()}
+    rounded_stats = {
+        group: {mk: round(mv, 3) for mk, mv in mdict.items()}
+        for group, mdict in stats.items()
+    }
+    return {
+        "passed": total_hard_violations == 0,
+        "sampledFrameCount": len(sample_frames),
+        "frameRange": [f_start, f_end],
+        "resolvedSkeleton": resolved,
+        "thresholds": {
+            "maxWristTwistDeg": max_wrist_twist,
+            "maxWristSwingDeg": max_wrist_swing,
+            "maxElbowFlexionDeg": max_elbow_flexion,
+            "maxKneeFlexionDeg": max_knee_flexion,
+            "maxBehindChestRatio": max_behind_chest_ratio,
+            "maxHeadPitchDeg": max_head_pitch,
+        },
+        "summaryMetrics": rounded_stats,
+        "violationCounts": violation_counts,
+        "violations": trimmed_violations,
+    }
+
+
+def _unwrap_angle_deg_series(values):
+    """对连续帧欧拉角序列执行相邻帧最短路径解缠绕，消除 ±360° 跳变。"""
+    if not values:
+        return []
+    out = [float(values[0])]
+    for val in values[1:]:
+        prev = out[-1]
+        cand = float(val)
+        while cand - prev > 180.0:
+            cand -= 360.0
+        while cand - prev < -180.0:
+            cand += 360.0
+        out.append(cand)
+    return out
+
+
+def _matches_any_pattern(name, patterns):
+    return any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
+
+
+def _transfer_animation(payload):
+    """在控制器绑定母场景与游戏导出/服装场景之间跨命名空间烘焙提取或无损投射骨骼动画（默认自动过滤 Tail* 与 hair* 动力学骨）。"""
+    mode = payload.get("mode")
+    if mode not in ("export_baked_skeleton", "apply_to_skeleton"):
+        raise BridgeError("mode 必须是 'export_baked_skeleton' 或 'apply_to_skeleton'。")
+
+    exclude_patterns = payload.get("exclude_patterns", ["Tail*", "hair*"])
+    if not isinstance(exclude_patterns, list) or any(not isinstance(p, str) or not p for p in exclude_patterns):
+        raise BridgeError("exclude_patterns 必须是非空通配符字符串数组（如 ['Tail*', 'hair*']）。")
+
+    if mode == "export_baked_skeleton":
+        destination = _safe_subdir_destination("snapshots", payload.get("filename"), ".anim.json")
+        if destination.exists():
+            raise BridgeError(f"目标动画快照已存在，Bridge 严禁覆盖：{destination}")
+        skel_root = _existing_transform(payload.get("skeleton_root"), "skeleton_root")
+        if cmds.nodeType(skel_root) != "joint":
+            raise BridgeError(f"skeleton_root 必须是骨骼根节点（joint）：{skel_root}")
+
+        time_info = _get_time_info({})
+        f_start = int(round(_finite_number(payload.get("frame_start", time_info["playbackMin"]), "frame_start")))
+        f_end = int(round(_finite_number(payload.get("frame_end", time_info["playbackMax"]), "frame_end")))
+        if f_start >= f_end:
+            raise BridgeError("frame_start 必须小于 frame_end。")
+
+        descendants = cmds.listRelatives(skel_root, allDescendents=True, fullPath=True, type="joint") or []
+        candidate_joints = [skel_root] + sorted(descendants)
+        included_joints = []
+        skipped_joints = []
+        for jnt in candidate_joints:
+            canonical = jnt.rsplit("|", 1)[-1].split(":")[-1]
+            if _matches_any_pattern(canonical, exclude_patterns):
+                skipped_joints.append(jnt)
+            else:
+                included_joints.append(jnt)
+
+        frames = list(range(f_start, f_end + 1))
+        sampled = {jnt: {"rotateX": [], "rotateY": [], "rotateZ": []} for jnt in included_joints}
+        for attr_t in ("translateX", "translateY", "translateZ"):
+            sampled[skel_root][attr_t] = []
+
+        with _without_undo_and_restore_time(f_start):
+            for fr in frames:
+                cmds.currentTime(fr, edit=True, update=True)
+                for attr_t in ("translateX", "translateY", "translateZ"):
+                    sampled[skel_root][attr_t].append(float(cmds.getAttr(f"{skel_root}.{attr_t}")))
+                for jnt in included_joints:
+                    for attr_r in ("rotateX", "rotateY", "rotateZ"):
+                        sampled[jnt][attr_r].append(float(cmds.getAttr(f"{jnt}.{attr_r}")))
+
+        objects_out = {}
+        canonical_map = {}
+        total_keys = 0
+        for jnt in included_joints:
+            canonical = jnt.rsplit("|", 1)[-1].split(":")[-1]
+            attr_records = {}
+            for attr, series in sampled[jnt].items():
+                clean_series = _unwrap_angle_deg_series(series) if attr.startswith("rotate") else series
+                keys = [
+                    {
+                        "time": float(fr),
+                        "value": round(float(val), 5),
+                        "inTangentType": "auto",
+                        "outTangentType": "auto",
+                        "inAngle": 0.0,
+                        "outAngle": 0.0,
+                        "inWeight": 1.0,
+                        "outWeight": 1.0,
+                        "lock": True,
+                    }
+                    for fr, val in zip(frames, clean_series)
+                ]
+                total_keys += len(keys)
+                attr_records[attr] = {
+                    "staticValue": round(float(clean_series[0]), 5),
+                    "curve": {
+                        "curve": "bridge_transferred",
+                        "curveType": "animCurveTA" if attr.startswith("rotate") else "animCurveTL",
+                        "preInfinity": "constant",
+                        "postInfinity": "constant",
+                        "weightedTangents": False,
+                        "keyCount": len(keys),
+                        "keys": keys,
+                    },
+                }
+            objects_out[jnt] = attr_records
+            canonical_map[canonical] = attr_records
+
+        bundle = {
+            "schemaVersion": "maya-codex-bridge-anim-snapshot/1.0",
+            "bridgeVersion": PLUGIN_VERSION,
+            "timeInfo": time_info,
+            "excludePatterns": exclude_patterns,
+            "objects": objects_out,
+            "canonicalJointMap": canonical_map,
+        }
+        destination.write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return {
+            "mode": "export_baked_skeleton",
+            "snapshot": str(destination),
+            "exportedJointCount": len(included_joints),
+            "excludedDynamicJointCount": len(skipped_joints),
+            "frameRange": [f_start, f_end],
+            "keyframeCount": total_keys,
+        }
+
+    # mode == "apply_to_skeleton"：按规范短骨骼名自动跨越命名空间无损写入目标场景变形骨架
+    snapshot_path = _safe_subdir_destination("snapshots", payload.get("filename"), ".anim.json")
+    if not snapshot_path.is_file():
+        raise BridgeError(f"找不到指定的动画快照文件：{snapshot_path}")
+    bundle = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    if bundle.get("schemaVersion") != "maya-codex-bridge-anim-snapshot/1.0":
+        raise BridgeError("动画快照版本不受支持。")
+
+    canonical_source = dict(bundle.get("canonicalJointMap") or {})
+    if not canonical_source:
+        for dag_key, rec in (bundle.get("objects") or {}).items():
+            cname = dag_key.rsplit("|", 1)[-1].split(":")[-1]
+            canonical_source[cname] = rec
+
+    target_root = _existing_transform(payload["target_root"], "target_root") if payload.get("target_root") is not None else None
+    raw_ns = payload.get("target_namespace")
+    ns_prefix = f"{raw_ns.strip().strip(':')}:" if isinstance(raw_ns, str) and raw_ns.strip() else None
+
+    scene_joints = cmds.ls(type="joint", long=True) or []
+    target_by_canonical = {}
+    for jnt in scene_joints:
+        if "|MotionSystem|" in jnt or "|FitSkeleton|" in jnt:
+            continue
+        if target_root and not (jnt == target_root or jnt.startswith(f"{target_root}|")):
+            continue
+        short = jnt.rsplit("|", 1)[-1]
+        if ns_prefix and not short.startswith(ns_prefix):
+            continue
+        canonical = short.split(":")[-1]
+        if _matches_any_pattern(canonical, exclude_patterns):
+            continue
+        prev = target_by_canonical.get(canonical)
+        if prev is None or ("|DeformationSystem|" in jnt and "|DeformationSystem|" not in prev):
+            target_by_canonical[canonical] = jnt
+
+    matched_joints = []
+    restored_plugs = []
+    with _atomic_undo_chunk("MayaCodexBridgeTransferAnimation") as state:
+        state["mutated"] = True
+        for canonical, attr_records in canonical_source.items():
+            if _matches_any_pattern(canonical, exclude_patterns):
+                continue
+            dst_joint = target_by_canonical.get(canonical)
+            if dst_joint is None:
+                continue
+            matched_joints.append(dst_joint)
+            rot_curves = []
+            for attr, record in attr_records.items():
+                try:
+                    plug = _validate_writable_plug(dst_joint, attr)
+                except BridgeError:
+                    continue
+                cmds.cutKey(plug, clear=True)
+                saved_curve = record.get("curve")
+                if saved_curve and saved_curve.get("keys"):
+                    for key in saved_curve["keys"]:
+                        cmds.setKeyframe(dst_joint, attribute=attr, time=(key["time"], key["time"]), value=key["value"])
+                    curves = _connected_anim_curves(dst_joint, attr)
+                    if curves:
+                        cmds.keyTangent(
+                            curves[0],
+                            edit=True,
+                            inTangentType="auto",
+                            outTangentType="auto",
+                        )
+                        if attr in ("rotateX", "rotateY", "rotateZ"):
+                            rot_curves.append(curves[0])
+                else:
+                    cmds.setAttr(plug, record["staticValue"])
+                restored_plugs.append(plug)
+            if rot_curves and hasattr(cmds, "filterCurve"):
+                try:
+                    cmds.filterCurve(*rot_curves, filter="euler")
+                except Exception:
+                    pass
+        if hasattr(cmds, "currentTime"):
+            cmds.currentTime(float(cmds.currentTime(query=True)), edit=True, update=True)
+
+    return {
+        "mode": "apply_to_skeleton",
+        "snapshot": str(snapshot_path),
+        "matchedJointCount": len(matched_joints),
+        "restoredPlugCount": len(restored_plugs),
+        "excludePatterns": exclude_patterns,
+    }
+
+
 ACTION_HANDLERS = {
     "maya_status": _status,
     "maya_get_selection": _get_selection,
@@ -4376,6 +5376,12 @@ ACTION_HANDLERS = {
     "maya_verify_exported_fbx": _verify_exported_fbx,
     "maya_save_scene_as": _save_scene_as,
     "maya_undo": _undo_last_action,
+    # v0.4.0 新增显示层播放修复、白名单 FBX 导入、非破坏道具约束、3D 生物力学硬限位校验与跨命名空间骨骼迁移
+    "maya_set_display_layers": _set_display_layers,
+    "maya_import_fbx": _import_fbx,
+    "maya_attach_prop": _attach_prop,
+    "maya_audit_biomechanics": _audit_biomechanics,
+    "maya_transfer_animation": _transfer_animation,
 }
 
 
